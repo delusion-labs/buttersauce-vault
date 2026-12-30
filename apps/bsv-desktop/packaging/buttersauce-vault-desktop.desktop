@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Buttersauce Vault
+Comment=Manage the local Buttersauce Vault daemon
+Exec=buttersauce-vault-desktop
+Icon=buttersauce-vault-desktop
+Terminal=false
+Categories=System;Security;

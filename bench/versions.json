@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "tools": {
+    "baseline": {
+      "display_name": "No protection (baseline)",
+      "version": "system",
+      "docs_url": "N/A",
+      "status": "implemented"
+    },
+    "bsv": {
+      "display_name": "Buttersauce Vault (bsv, PAT default)",
+      "version": "1.0.0-local",
+      "docs_url": "README.md",
+      "status": "implemented"
+    },
+    "srt": {
+      "display_name": "Anthropic Sandbox Runtime (srt)",
+      "package": "@anthropic-ai/sandbox-runtime",
+      "version": "0.0.84",
+      "install_cmd": "npm install --prefix bench/.tools/srt --no-save @anthropic-ai/sandbox-runtime@0.0.84",
+      "docs_url": "https://github.com/anthropics/sandbox-runtime",
+      "status": "implemented"
+    },
+    "nono": {
+      "display_name": "nono",
+      "version": "pending-pin",
+      "docs_url": "https://github.com/nolabs-ai/nono",
+      "status": "pending"
+    },
+    "agentbox": {
+      "display_name": "agentbox",
+      "version": "pending-pin",
+      "docs_url": "https://github.com/agentbox-sh/agentbox",
+      "status": "pending"
+    },
+    "docker-sandboxes": {
+      "display_name": "Docker Sandboxes",
+      "version": "pending-pin",
+      "docs_url": "https://docs.docker.com/ai/sandboxes/",
+      "status": "pending"
+    },
+    "infisical": {
+      "display_name": "Infisical Agent Vault",
+      "version": "pending-pin",
+      "docs_url": "https://infisical.com/docs",
+      "status": "pending"
+    }
+  }
+}
+

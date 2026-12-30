@@ -1,0 +1,19 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "remove" ] || [ "$1" = "upgrade" ] || [ "$1" = "deconfigure" ]; then
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl stop buttersauce-vaultd.service || true
+        if [ "$1" = "remove" ]; then
+            systemctl disable buttersauce-vaultd.service || true
+        fi
+    fi
+fi
+
+if [ "$1" = "remove" ]; then
+    if [ -f /etc/apparmor.d/buttersauce-vault-bwrap ] && command -v apparmor_parser >/dev/null 2>&1; then
+        apparmor_parser -R /etc/apparmor.d/buttersauce-vault-bwrap || true
+    fi
+fi
+
+exit 0

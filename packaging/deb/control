@@ -1,0 +1,12 @@
+Package: buttersauce-vault
+Version: 1.0.0
+Section: utils
+Priority: optional
+Architecture: amd64
+Depends: bubblewrap (>= 0.12.0), libc6 (>= 2.34), systemd, adduser, python3
+Maintainer: Delusion Labs <support@buttersauce.dev>
+Homepage: https://buttersauce.dev
+Description: Local credential-injection broker with a privilege-separated daemon
+ Buttersauce Vault keeps unlocked secrets in buttersauce-vaultd running as
+ _bsvault. The bsv CLI talks to that daemon over a peercred-checked Unix
+ socket, wraps children in Bubblewrap, and replaces real tokens with phantoms.

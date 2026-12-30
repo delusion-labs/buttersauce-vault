@@ -1,0 +1,10 @@
+Source: buttersauce-vault-desktop
+Section: utils
+Priority: optional
+Maintainer: Delusion Labs <support@buttersauce.dev>
+Standards-Version: 4.7.0
+
+Package: buttersauce-vault-desktop
+Architecture: amd64
+Description: Desktop companion for Buttersauce Vault
+ A local graphical control app for buttersauce-vaultd.

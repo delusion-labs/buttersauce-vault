@@ -1,0 +1,24 @@
+[package]
+name = "bsv-sandbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+description = "Fail-closed Bubblewrap vault session for Buttersauce Vault"
+
+[features]
+default = []
+broker = []
+
+[dependencies]
+hex = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

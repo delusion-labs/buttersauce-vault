@@ -1,0 +1,28 @@
+#!/bin/sh
+set -e
+
+unload_apparmor_profile() {
+    if command -v apparmor_parser >/dev/null 2>&1; then
+        if [ -f /etc/apparmor.d/buttersauce-vault-bwrap ]; then
+            apparmor_parser -R /etc/apparmor.d/buttersauce-vault-bwrap || true
+        else
+            printf 'profile buttersauce-vault-bwrap {}\n' | apparmor_parser -R 2>/dev/null || true
+        fi
+    fi
+}
+
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+    unload_apparmor_profile
+    rm -f /run/buttersauce-vault/vaultd.sock
+    rm -rf /run/buttersauce-vault/sessions
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload || true
+    fi
+fi
+
+if [ "$1" = "purge" ]; then
+    rm -rf /var/lib/buttersauce-vault
+    rm -rf /run/buttersauce-vault
+fi
+
+exit 0

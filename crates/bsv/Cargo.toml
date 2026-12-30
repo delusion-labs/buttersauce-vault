@@ -1,0 +1,46 @@
+[package]
+name = "bsv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+description = "Local credential-injection broker CLI for Buttersauce Vault"
+
+[[bin]]
+name = "bsv"
+path = "src/main.rs"
+
+[[test]]
+name = "slice3b_broker"
+required-features = ["broker"]
+
+[features]
+default = []
+broker = ["bsv-sandbox/broker"]
+
+[dependencies]
+bsv-core = { workspace = true }
+bsv-sandbox = { workspace = true }
+clap = { workspace = true }
+rpassword = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+bsv-core = { workspace = true, features = ["dev-issuer", "test-hooks"] }
+bsv-sandbox = { workspace = true }
+ed25519-dalek = { workspace = true }
+hex = { workspace = true }
+ring = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,41 @@
+#!/bin/sh
+set -e
+
+require_bwrap_floor() {
+    if ! command -v bwrap >/dev/null 2>&1; then
+        echo "buttersauce-vault: bubblewrap is required (>= 0.12.0, CVE-2026-87766)" >&2
+        exit 1
+    fi
+    version=$(bwrap --version | awk '{print $2}')
+    major=$(echo "$version" | cut -d. -f1)
+    minor=$(echo "$version" | cut -d. -f2)
+    if [ "$major" -lt 0 ] || { [ "$major" -eq 0 ] && [ "$minor" -lt 12 ]; }; then
+        echo "buttersauce-vault: bubblewrap $version is below 0.12.0 (CVE-2026-87766)" >&2
+        echo "Debian 13 ships 0.12.0. Stock Ubuntu 24.04 ships 0.9.0 and needs a newer package." >&2
+        exit 1
+    fi
+}
+
+if [ "$1" = "configure" ]; then
+    require_bwrap_floor
+    if command -v systemd-sysusers >/dev/null 2>&1; then
+        systemd-sysusers /usr/lib/sysusers.d/buttersauce-vault.conf
+    fi
+    if command -v systemd-tmpfiles >/dev/null 2>&1; then
+        systemd-tmpfiles --create /usr/lib/tmpfiles.d/buttersauce-vault.conf
+    fi
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ] && ! id -nG "$SUDO_USER" 2>/dev/null | grep -qw bsv-users; then
+        usermod -aG bsv-users "$SUDO_USER" || true
+        echo "buttersauce-vault: added $SUDO_USER to group bsv-users; log out and back in before running bsv"
+    fi
+    if [ -f /etc/apparmor.d/buttersauce-vault-bwrap ] && command -v apparmor_parser >/dev/null 2>&1; then
+        apparmor_parser -r /etc/apparmor.d/buttersauce-vault-bwrap || true
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload || true
+        systemctl enable buttersauce-vaultd.service || true
+        systemctl restart buttersauce-vaultd.service || true
+    fi
+fi
+
+exit 0

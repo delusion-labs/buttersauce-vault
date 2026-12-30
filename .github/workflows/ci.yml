@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, "hardening/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  workspace:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Install isolation & test tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap util-linux systemd openssl openssh-server
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy (default features)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (broker feature)
+        run: cargo clippy -p bsv -p bsv-sandbox --all-targets --features bsv/broker -- -D warnings
+      - name: Build test daemon and CLI (dev-issuer + test-hooks)
+        run: cargo build -p buttersauce-vaultd -p bsv --features bsv-core/dev-issuer,bsv-core/test-hooks
+      - name: Test workspace (serial for env-mutating daemon fixtures)
+        run: cargo test --workspace --no-fail-fast -- --test-threads=1
+      - name: Test broker feature
+        run: cargo test -p bsv --features broker --test slice3b_broker -- --test-threads=1
+      - name: Verify default release build (no dev-issuer, no test-hooks, no broker)
+        run: |
+          cargo build --workspace --release --locked
+          cargo test --release -p bsv-core --test release_issuer
+          if ./target/release/bsv --help | grep -qE '^[[:space:]]+broker[[:space:]]'; then
+            echo "FAIL: default release bsv unexpectedly includes broker subcommand" >&2
+            exit 1
+          fi
+      - name: Verify headless .deb package
+        run: |
+          bash packaging/deb/build-deb.sh
+          DEB="dist/buttersauce-vault_1.0.0_amd64.deb"
+          DEPS="$(dpkg-deb -f "$DEB" Depends)"
+          echo "Depends: $DEPS"
+          echo "$DEPS" | grep -qE 'bubblewrap \(>= 0\.12\.0\)'
+          if echo "$DEPS" | grep -qiE 'gtk|webkit|ayatana'; then
+            echo "FAIL: headless .deb pulled GUI dependency" >&2
+            exit 1
+          fi
+
+  desktop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Install Tauri Linux and daemon test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bubblewrap \
+            util-linux \
+            systemd \
+            openssl \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            pkg-config
+      - name: Build workspace daemon and CLI for desktop integration tests
+        run: cargo build -p buttersauce-vaultd -p bsv
+      - name: Frontend syntax, unit tests, and design-system guard
+        working-directory: apps/bsv-desktop
+        run: |
+          npm run build
+          npm test
+          npm run check:design
+      - name: Tauri Rust format, clippy, and unit tests
+        working-directory: apps/bsv-desktop/src-tauri
+        run: |
+          cargo fmt -- --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+  audit-and-deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Install cargo-audit and cargo-deny
+        run: cargo install --locked cargo-audit cargo-deny
+      - name: Audit root workspace and desktop dependencies
+        run: |
+          cargo audit
+          (cd apps/bsv-desktop/src-tauri && cargo audit)
+      - name: Deny check (root advisories/licenses/sources + desktop full)
+        run: |
+          cargo deny check advisories licenses sources
+          (cd apps/bsv-desktop/src-tauri && cargo deny check)
+
+  bench-self-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Run bench harness self-tests
+        run: ./bench/run.sh --self-test

@@ -1,0 +1,90 @@
+---
+# Headless fleet rollout for Buttersauce Vault. No cloud control plane.
+- name: Install and enroll Buttersauce Vault
+  hosts: "{{ bsv_hosts | default('buttersauce_vault') }}"
+  become: true
+  vars:
+    bsv_deb_src: "{{ playbook_dir }}/../../dist/buttersauce-vault_1.0.0_amd64.deb"
+    bsv_org_pubkey_src: ""
+    bsv_policy_src: ""
+    bsv_license_src: ""
+    bsv_siem_config_src: ""
+  tasks:
+    - name: Install the signed .deb
+      ansible.builtin.apt:
+        deb: "{{ bsv_deb_src }}"
+        state: present
+
+    - name: Ensure the daemon is running
+      ansible.builtin.systemd:
+        name: buttersauce-vaultd.service
+        state: started
+        enabled: true
+
+    - name: Stage enrollment artifacts
+      ansible.builtin.file:
+        path: /etc/buttersauce-vault
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Copy org public key
+      ansible.builtin.copy:
+        src: "{{ bsv_org_pubkey_src }}"
+        dest: /root/bsv-org-pubkey
+        mode: "0644"
+      when: bsv_org_pubkey_src | length > 0
+
+    - name: Copy signed org policy
+      ansible.builtin.copy:
+        src: "{{ bsv_policy_src }}"
+        dest: /root/bsv-org-policy.bsvpolicy
+        mode: "0644"
+      when: bsv_policy_src | length > 0
+
+    - name: Copy offline license
+      ansible.builtin.copy:
+        src: "{{ bsv_license_src }}"
+        dest: /root/bsv-license.json
+        mode: "0600"
+      when: bsv_license_src | length > 0
+
+    - name: Copy SIEM sink config
+      ansible.builtin.copy:
+        src: "{{ bsv_siem_config_src }}"
+        dest: /root/bsv-siem.toml
+        mode: "0600"
+      when: bsv_siem_config_src | length > 0
+
+    - name: Enroll org policy, license, and SIEM sinks
+      ansible.builtin.command:
+        argv:
+          - bsv
+          - enroll
+          - --non-interactive
+          - --org-pubkey
+          - /root/bsv-org-pubkey
+          - --policy
+          - /root/bsv-org-policy.bsvpolicy
+          - --license
+          - /root/bsv-license.json
+          - --siem-config
+          - /root/bsv-siem.toml
+      when:
+        - bsv_org_pubkey_src | length > 0
+        - bsv_policy_src | length > 0
+      register: bsv_enroll
+      changed_when: bsv_enroll.rc == 0
+
+    - name: Check machine-readable status
+      ansible.builtin.command: bsv status --json
+      register: bsv_status
+      changed_when: false
+
+    - name: Require a parseable status document
+      ansible.builtin.assert:
+        that:
+          - bsv_status.stdout | from_json
+          - (bsv_status.stdout | from_json).daemon == 'buttersauce-vaultd'
+          - (bsv_status.stdout | from_json).bubblewrap.meets_floor | bool

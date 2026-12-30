@@ -1,0 +1,6 @@
+# Process spawn only through the Bubblewrap sandbox.
+# crates/bsv-sandbox is the sole allowed #[expect(clippy::disallowed_methods)] site.
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "spawn only via bsv-sandbox (bwrap); no raw Command::new" },
+    { path = "tokio::process::Command::new", reason = "spawn only via bsv-sandbox (bwrap); no raw Command::new", allow-invalid = true },
+]

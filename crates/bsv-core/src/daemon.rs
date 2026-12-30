@@ -1,0 +1,2478 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{oneshot, Mutex};
+use zeroize::Zeroizing;
+
+use crate::approver::{
+    self, ApprovalScope, ApprovalSubmission, ChallengeStore, DEFAULT_CHALLENGE_TTL_S,
+};
+use crate::audit::Audit;
+use crate::error::{BsvError, Result};
+use crate::ipc::{read_frame, write_frame};
+use crate::license::{self, LicenseFile};
+use crate::mock::{spawn_mock, MockRoute};
+use crate::paths::{
+    audit_path, bsv_home, daemon_sock_path, ensure_home, ensure_runtime, runtime_dir, vault_path,
+};
+use crate::peer::{peer_allowed, peer_cred, set_allow_uids};
+use crate::profiles::Profile;
+use crate::proto::{Request, Response, SessionEvent, DEFAULT_TTL_S, MAX_SECRET, PROTOCOL_VERSION};
+use crate::proxy::OriginMap;
+use crate::session::{start_proxy_session, StartedSession};
+use crate::vault::{UnlockedSecret, Vault};
+
+const DRILL_DECOY: &str = "ghp_drilldecoyTOKENvalue0001";
+
+struct UnlockState {
+    vault: Vault,
+    secrets: Vec<UnlockedSecret>,
+    drill_secret: Option<UnlockedSecret>,
+    until: Instant,
+}
+
+struct LiveSession {
+    owner_uid: u32,
+    started: StartedSession,
+}
+
+struct PendingApproval {
+    owner_uid: u32,
+    requester_pid: i32,
+    profile: String,
+    argv0: String,
+    github_app: Option<String>,
+    secret: Option<String>,
+    ssh_key: Option<String>,
+    scope: ApprovalScope,
+    challenge_nonce: String,
+    vault_id: String,
+    issued_at: i64,
+    expires_at: i64,
+    deadline: Instant,
+    decision: oneshot::Sender<bool>,
+}
+
+pub struct DaemonState {
+    home: PathBuf,
+    runtime: PathBuf,
+    unlock: Option<UnlockState>,
+    sessions: HashMap<String, LiveSession>,
+    origins: OriginMap,
+    org_policy: Option<crate::policy::OrgPolicy>,
+    approvals: HashMap<String, PendingApproval>,
+    challenges: ChallengeStore,
+}
+
+impl DaemonState {
+    fn new(home: PathBuf, runtime: PathBuf) -> Self {
+        Self {
+            home,
+            runtime,
+            unlock: None,
+            sessions: HashMap::new(),
+            origins: OriginMap::new(),
+            org_policy: None,
+            approvals: HashMap::new(),
+            challenges: ChallengeStore::new(),
+        }
+    }
+
+    fn unlocked_secrets(&mut self) -> Result<Vec<UnlockedSecret>> {
+        self.expire_if_needed();
+        self.unlock
+            .as_ref()
+            .map(|state| state.secrets.clone())
+            .ok_or_else(|| BsvError::msg("LOCKED: vault is locked"))
+    }
+
+    fn expire_if_needed(&mut self) {
+        if let Some(state) = &self.unlock {
+            if Instant::now() >= state.until {
+                self.unlock = None;
+            }
+        }
+    }
+}
+
+pub struct ServeConfig {
+    pub socket: PathBuf,
+    pub allow_uids: Vec<u32>,
+}
+
+impl ServeConfig {
+    pub fn from_env() -> Result<Self> {
+        Ok(Self {
+            socket: daemon_sock_path()?,
+            allow_uids: Vec::new(),
+        })
+    }
+}
+
+pub async fn serve() -> Result<()> {
+    serve_with(ServeConfig::from_env()?).await
+}
+
+pub async fn serve_with(config: ServeConfig) -> Result<()> {
+    crate::ca::install_crypto_provider();
+    set_allow_uids(config.allow_uids);
+    let home = bsv_home()?;
+    let runtime = runtime_dir()?;
+    ensure_home(&home)?;
+    ensure_runtime(&runtime)?;
+    let sock = config.socket;
+    if let Some(parent) = sock.parent() {
+        ensure_runtime(parent)?;
+    }
+    if sock.exists() {
+        let _ = std::fs::remove_file(&sock);
+    }
+    let listener = UnixListener::bind(&sock)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o660))?;
+        crate::paths::apply_system_group(&sock)?;
+    }
+    let mut initial = DaemonState::new(home, runtime);
+    if reload_org_and_siem(&mut initial).is_err() {
+        tracing::debug!("org/siem reload failed");
+    }
+    crate::siem::install(crate::siem::start_from_disk());
+    let state = Arc::new(Mutex::new(initial));
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    loop {
+        tokio::select! {
+            _ = sigterm.recv() => break,
+            _ = sigint.recv() => break,
+            _ = sighup.recv() => {
+                let mut guard = state.lock().await;
+                let _ = reload_org_and_siem(&mut guard);
+                crate::siem::install(crate::siem::start_from_disk());
+            }
+            accepted = listener.accept() => {
+                let (stream, _) = accepted?;
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    if handle_conn(stream, state).await.is_err() {
+                        tracing::debug!("ipc client failed");
+                    }
+                });
+            }
+        }
+    }
+    shutdown_state(state, &sock).await;
+    Ok(())
+}
+
+async fn shutdown_state(state: Arc<Mutex<DaemonState>>, sock: &PathBuf) {
+    let mut guard = state.lock().await;
+    guard.unlock = None;
+    let sessions: Vec<LiveSession> = guard.sessions.drain().map(|(_, session)| session).collect();
+    drop(guard);
+    for session in sessions {
+        session.started.stop();
+    }
+    let _ = std::fs::remove_file(sock);
+}
+
+async fn handle_conn(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>) -> Result<()> {
+    let cred = peer_cred(&stream)?;
+    if !peer_allowed(cred.uid) {
+        {
+            let guard = state.lock().await;
+            if let Ok(audit) = Audit::open(&audit_path(&guard.home)) {
+                let detail = json!({
+                    "reason": "DENIED_PEER",
+                    "uid": cred.uid,
+                    "gid": cred.gid,
+                    "pid": cred.pid
+                });
+                let _ = audit.append("deny", &detail);
+                crate::siem::current().emit("peer_denied", &detail);
+            }
+        }
+        let resp = Response::err("peer", "DENIED_PEER", "peer uid is not allowed");
+        let _ = write_frame(&mut stream, &resp).await;
+        return Ok(());
+    }
+    let req: Request = read_frame(&mut stream).await?;
+    if req.v != PROTOCOL_VERSION {
+        write_frame(
+            &mut stream,
+            &Response::err(req.id, "VERSION", "unsupported protocol version"),
+        )
+        .await?;
+        return Ok(());
+    }
+    if req.op == "RunSubscribe" {
+        return handle_subscribe(stream, state, req, cred.uid).await;
+    }
+    let run_start = req.op == "RunStart";
+    if run_start {
+        let require_approval = match req.body.get("require_approval") {
+            None => false,
+            Some(value) => match value.as_bool() {
+                Some(value) => value,
+                None => {
+                    write_frame(
+                        &mut stream,
+                        &Response::err(req.id, "DENIED_POLICY", "invalid approval flag"),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            },
+        };
+        if require_approval {
+            tokio::select! {
+                biased;
+                result = wait_for_disconnect(&stream) => {
+                    result?;
+                    return Ok(());
+                }
+                result = request_approval(Arc::clone(&state), &req, cred.uid, cred.pid) => {
+                    if result.is_err() {
+                        write_frame(&mut stream, &Response::err(req.id, "DENIED_POLICY", "Approval rejected or timed out")).await?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+    let resp = dispatch(Arc::clone(&state), req, cred.uid).await;
+    if let Err(error) = write_frame(&mut stream, &resp).await {
+        if run_start {
+            if let Some(id) = resp
+                .body
+                .as_ref()
+                .and_then(|body| body.get("session_id"))
+                .and_then(Value::as_str)
+            {
+                let session = state.lock().await.sessions.remove(id);
+                if let Some(session) = session {
+                    session.started.stop();
+                }
+            }
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+async fn wait_for_disconnect(stream: &UnixStream) -> Result<()> {
+    loop {
+        stream.readable().await?;
+        let mut byte = [0];
+        match stream.try_read(&mut byte) {
+            Ok(0) => return Ok(()),
+            Ok(_) => return Err(BsvError::msg("unexpected data while waiting for approval")),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+async fn handle_subscribe(
+    mut stream: UnixStream,
+    state: Arc<Mutex<DaemonState>>,
+    req: Request,
+    uid: u32,
+) -> Result<()> {
+    let session_id = req
+        .body
+        .get("session_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    {
+        let guard = state.lock().await;
+        match guard.sessions.get(&session_id) {
+            Some(session) if session.owner_uid == uid => {}
+            Some(_) => {
+                write_frame(
+                    &mut stream,
+                    &Response::err(req.id, "DENIED_PEER", "session belongs to another user"),
+                )
+                .await?;
+                return Ok(());
+            }
+            None => {
+                write_frame(
+                    &mut stream,
+                    &Response::err(req.id, "NOT_FOUND", "session not found"),
+                )
+                .await?;
+                return Ok(());
+            }
+        }
+    }
+    write_frame(
+        &mut stream,
+        &Response::ok(req.id, json!({ "subscribed": true })),
+    )
+    .await?;
+    loop {
+        let snapshot = {
+            let mut guard = state.lock().await;
+            guard.sessions.get_mut(&session_id).map(|session| {
+                let trip = session
+                    .started
+                    .tripwire_hit
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                let event = session.started.events.try_recv().ok();
+                (trip, event)
+            })
+        };
+        match snapshot {
+            None => {
+                let event = SessionEvent {
+                    v: PROTOCOL_VERSION,
+                    session_id: session_id.clone(),
+                    event: "end".into(),
+                    detail: json!({}),
+                };
+                write_frame(&mut stream, &event).await?;
+                break;
+            }
+            Some((trip, event)) => {
+                if let Some(payload) = event {
+                    let name = payload
+                        .get("event")
+                        .and_then(Value::as_str)
+                        .unwrap_or("inject");
+                    let detail = payload.get("detail").cloned().unwrap_or(json!({}));
+                    let frame = SessionEvent {
+                        v: PROTOCOL_VERSION,
+                        session_id: session_id.clone(),
+                        event: name.into(),
+                        detail,
+                    };
+                    write_frame(&mut stream, &frame).await?;
+                    if name == "tripwire" || trip {
+                        break;
+                    }
+                } else if trip {
+                    let frame = SessionEvent {
+                        v: PROTOCOL_VERSION,
+                        session_id: session_id.clone(),
+                        event: "tripwire".into(),
+                        detail: json!({}),
+                    };
+                    write_frame(&mut stream, &frame).await?;
+                    break;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn dispatch(state: Arc<Mutex<DaemonState>>, req: Request, uid: u32) -> Response {
+    match handle_op(state, &req, uid).await {
+        Ok(body) => Response::ok(req.id, body),
+        Err(error) => {
+            let message = error.to_string();
+            let code = if message.starts_with("AUDIT_SENSITIVE") {
+                "AUDIT_SENSITIVE"
+            } else if message.starts_with("LOCKED") {
+                "LOCKED"
+            } else if message.contains("DENIED_PEER") {
+                "DENIED_PEER"
+            } else if message.contains("already") {
+                "EXISTS"
+            } else if message.contains("not found") || message.contains("not initialized") {
+                "NOT_FOUND"
+            } else if message.contains("decrypt failed") || message.contains("passphrase") {
+                "BAD_PASSPHRASE"
+            } else if message.contains("DENIED_POLICY") {
+                "DENIED_POLICY"
+            } else if message.contains("requires") || message.contains("missing") {
+                "NO_SECRET"
+            } else {
+                "INTERNAL"
+            };
+            let message = match code {
+                "AUDIT_SENSITIVE" => "Historical audit data requires review; securely archive and rotate the ledger before signed export",
+                "LOCKED" => "Vault is locked",
+                "DENIED_PEER" => "Peer is not allowed",
+                "EXISTS" => "Resource already exists",
+                "NOT_FOUND" => "Resource not found or vault not initialized",
+                "BAD_PASSPHRASE" => "Passphrase or decryption failed",
+                "NO_SECRET" => "Required resource is missing",
+                "DENIED_POLICY" => "DENIED_POLICY: policy_violation",
+                _ if message.contains("expired") => "License is expired",
+                _ if message.contains("policy_violation") => "policy_violation",
+                _ => "Daemon request failed",
+            };
+            Response::err(req.id, code, message)
+        }
+    }
+}
+
+async fn handle_op(state: Arc<Mutex<DaemonState>>, req: &Request, uid: u32) -> Result<Value> {
+    match req.op.as_str() {
+        "Ping" => Ok(json!({
+            "daemon": "buttersauce-vaultd",
+            "version": "1.0.0"
+        })),
+        "Init" => op_init(state, req).await,
+        "Unlock" => op_unlock(state, req).await,
+        "Lock" => op_lock(state).await,
+        "Status" => op_status(state).await,
+        "StatusJson" => op_status_json(state).await,
+        "DesktopStatus" => op_desktop_status(state).await,
+        "ConfigReload" => op_config_reload(state).await,
+        "PolicyShow" => op_policy_show(state).await,
+        "ProfileList" => op_profile_list(state).await,
+        "PolicyInstallCheck" => op_policy_install_check(state, req).await,
+        "Import" => op_import(state, req, uid).await,
+        "ImportSsh" => op_import_ssh(state, req, uid).await,
+        "ImportGithubApp" => op_import_github_app(state, req, uid).await,
+        "List" => op_list(state, true).await,
+        "ListMetadata" => op_list(state, false).await,
+        "Rm" => op_rm(state, req, uid).await,
+        "AuditList" => op_audit_list(state, req).await,
+        "DesktopAuditList" => op_desktop_audit_list(state, req).await,
+        "AuditVerify" => op_audit_verify(state).await,
+        "AuditCheckpoint" => op_audit_checkpoint(state).await,
+        "AuditExportSigned" => op_audit_export_signed(state).await,
+        "DesktopAuditExportSigned" => op_desktop_audit_export_signed(state).await,
+        "VaultExport" => op_vault_export(state, req, uid).await,
+        "VaultRestore" => op_vault_restore(state, req, uid).await,
+        "LicenseStatus" => op_license_status(state).await,
+        "LicenseSet" => op_license_set(state, req).await,
+        "SetOrigin" => op_set_origin(state, req).await,
+        "DrillStart" => op_drill_start(state).await,
+        "ApproverPair" => op_approver_pair(state, req, uid).await,
+        "ApproverList" => op_approver_list(state).await,
+        "ApproverRemove" => op_approver_remove(state, req, uid).await,
+        "ApprovalChallenge" => op_approval_challenge(state, req, uid).await,
+        "ApprovalSubmit" => op_approval_submit(state, req, uid).await,
+        "ApprovalList" => op_approval_list(state, uid).await,
+        "ApprovalDecide" => op_approval_decide(state, req, uid).await,
+        "RunStart" => op_run_start(state, req, uid).await,
+        "RunKill" | "RunEnd" => op_run_end(state, req, uid).await,
+        other => Err(BsvError::msg(format!("unknown op {other}"))),
+    }
+}
+
+async fn op_profile_list(state: Arc<Mutex<DaemonState>>) -> Result<Value> {
+    let mut guard = state.lock().await;
+    guard.expire_if_needed();
+    let org = guard.org_policy.as_ref();
+    let profiles: Vec<Value> = [Profile::Github, Profile::Llm, Profile::Pkg, Profile::Ssh]
+        .into_iter()
+        .map(|profile| {
+            let local = crate::profiles::Policy::for_profile(profile, &[]);
+            let merged = match org {
+                Some(org) => crate::policy::narrow_http_policy(local.clone(), org),
+                None => local.clone(),
+            };
+            let hosts: Vec<Value> = local
+                .hosts
+                .iter()
+                .map(|rule| {
+                    json!({
+                        "host": rule.host,
+                        "inject": rule.inject,
+                        "org_blocked": !merged.host_allowed(&rule.host)
+                    })
+                })
+                .collect();
+            let methods: Vec<&str> = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]
+                .into_iter()
+                .filter(|method| {
+                    local.method_allowed(method)
+                        && org.is_none_or(|policy| {
+                            crate::policy::method_allowed_by_org(policy, method)
+                        })
+                })
+                .collect();
+            let org_blocked_methods: Vec<&str> = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]
+                .into_iter()
+                .filter(|method| {
+                    local.method_allowed(method)
+                        && org.is_some_and(|policy| {
+                            !crate::policy::method_allowed_by_org(policy, method)
+                        })
+                })
+                .collect();
+            let restricted_paths = if profile == Profile::Github {
+                crate::profiles::GITHUB_RESTRICTED_PATH_PREFIXES
+            } else {
+                &[]
+            };
+            json!({ "name": profile.as_str(), "hosts": hosts, "methods": methods,
+                "org_blocked_methods": org_blocked_methods, "restricted_paths": restricted_paths })
+        })
+        .collect();
+    let constraints = org.map(|policy| {
+        json!({
+            "denied_path_prefixes": policy.denied_path_prefixes,
+            "allowed_ssh_hosts": policy.allowed_ssh_hosts,
+            "denied_ssh_hosts": policy.denied_ssh_hosts,
+            "allowed_hosts": policy.allowed_hosts,
+            "denied_hosts": policy.denied_hosts
+        })
+    });
+    let mut result = crate::siem::current()
+        .redact_secret(&json!({ "profiles": profiles, "org_constraints": constraints }));
+    if let Some(unlock) = &guard.unlock {
+        crate::proxy::scrub_secret_values(&mut result, &unlock.secrets);
+    } else if let Some(constraints) = result
+        .get_mut("org_constraints")
+        .and_then(Value::as_object_mut)
+    {
+        for value in constraints.values_mut() {
+            if let Some(items) = value.as_array_mut() {
+                for item in items {
+                    *item = json!("[redacted while locked]");
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn require_paired_approval_if_enrolled(
+    guard: &mut DaemonState,
+    req: &Request,
+    uid: u32,
+    expected_scope: &ApprovalScope,
+    always_require: bool,
+) -> Result<()> {
+    let approvers = approver::load_approvers(&guard.home)?;
+    if approvers.is_empty() {
+        if always_require {
+            return Err(BsvError::msg(
+                "DENIED_POLICY: paired approver signature required",
+            ));
+        }
+        return Ok(());
+    }
+    let vault_id = Vault::vault_id(&vault_path(&guard.home))?;
+    if let Some(grant_id) = req.body.get("approval_grant").and_then(Value::as_str) {
+        guard
+            .challenges
+            .consume_grant(grant_id, &vault_id, uid, expected_scope)?;
+    } else if let Some(approval_val) = req.body.get("approval") {
+        let sub: ApprovalSubmission = serde_json::from_value(approval_val.clone())
+            .map_err(|_| BsvError::msg("DENIED_POLICY: invalid approval payload"))?;
+        guard
+            .challenges
+            .verify_and_consume(&guard.home, &sub, &vault_id, uid, expected_scope)?;
+    } else {
+        return Err(BsvError::msg(
+            "DENIED_POLICY: paired-device approval required",
+        ));
+    }
+    if let Ok(audit) = Audit::open(&audit_path(&guard.home)) {
+        let _ = audit.append("approval_allow", &json!({ "uid": uid }));
+    }
+    Ok(())
+}
+
+async fn op_approver_pair(
+    state: Arc<Mutex<DaemonState>>,
+    req: &Request,
+    uid: u32,
+) -> Result<Value> {
+    let label = req
+        .body
+        .get("label")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BsvError::msg("label required"))?;
+    let pubkey_hex = req
+        .body
+        .get("pubkey")
+        .or_else(|| req.body.get("pubkey_hex"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| BsvError::msg("pubkey required"))?;
+    let parsed_key = license::parse_pubkey_hex(pubkey_hex)?;
+    let normalized_hex = hex::encode(parsed_key.to_bytes());
+    let mut guard = state.lock().await;
+    let existing = approver::load_approvers(&guard.home)?;
+    if existing.is_empty() {
+        let vault_pass = req
+            .body
+            .get("vault_passphrase")
+            .and_then(Value::as_str)
+            .ok_or_else(|| BsvError::msg("vault_passphrase required for first approver"))?;
+        Vault::verify_passphrase(&vault_path(&guard.home), vault_pass)?;
+    } else {
+        let scope = ApprovalScope {
+            action: "approver_pair".into(),
+            payload_sha256: approver::sha256_hex(normalized_hex.as_bytes()),
+            ..ApprovalScope::default()
+        };
+        require_paired_approval_if_enrolled(&mut guard, req, uid, &scope, true)?;
+    }
+    let rec = approver::add_approver(&guard.home, label, &normalized_hex)?;
+    if let Ok(audit) = Audit::open(&audit_path(&guard.home)) {
+        let _ = audit.append("approver_pair", &json!({ "uid": uid }));
+    }
+    Ok(serde_json::to_value(rec)?)
+}
+
+async fn op_approver_list(state: Arc<Mutex<DaemonState>>) -> Result<Value> {
+    let guard = state.lock().await;
+    let approvers = approver::load_approvers(&guard.home)?;
+    Ok(json!({ "approvers": approvers }))
+}
+
+async fn op_approver_remove(
+    state: Arc<Mutex<DaemonState>>,
+    req: &Request,
+    uid: u32,
+) -> Result<Value> {
+    let key_id = req
+        .body
+        .get("key_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BsvError::msg("key_id required"))?;
+    let mut guard = state.lock().await;
+    let scope = ApprovalScope {
+        action: "approver_remove".into(),
+        path_or_ref: key_id.to_string(),
+        ..ApprovalScope::default()
+    };
+    require_paired_approval_if_enrolled(&mut guard, req, uid, &scope, true)?;
+    approver::remove_approver(&guard.home, key_id)?;
+    if let Ok(audit) = Audit::open(&audit_path(&guard.home)) {
+        let _ = audit.append("approver_remove", &json!({ "uid": uid }));
+    }
+    Ok(json!({ "removed": true }))
+}
+
+async fn op_approval_challenge(
+    state: Arc<Mutex<DaemonState>>,
+    req: &Request,
+    uid: u32,
+) -> Result<Value> {
+    let action = req
+        .body
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BsvError::msg("action required"))?
+        .to_string();
+    let ttl_s = req
+        .body
+        .get("ttl_s")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_CHALLENGE_TTL_S);
+    let scope = ApprovalScope {
+        action,
+        host: req
+            .body
+            .get("host")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        repo: req
+            .body
+            .get("repo")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        branch: req
+            .body
+            .get("branch")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        method: req
+            .body
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        path_or_ref: req
+            .body
+            .get("path_or_ref")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        payload_sha256: req
+            .body
+            .get("payload_sha256")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        session_id: req
+            .body
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    };
+    let mut guard = state.lock().await;
+    let vault_id = Vault::vault_id(&vault_path(&guard.home))?;
+    let challenge = guard.challenges.issue(vault_id, uid, scope, ttl_s)?;
+    let mut out = json!({
+        "challenge_id": challenge.challenge_nonce,
+        "challenge_nonce": challenge.challenge_nonce,
+        "vault_id": challenge.vault_id,
+        "requester_uid": challenge.requester_uid,
+        "scope": challenge.scope,
+        "issued_at": challenge.issued_at,
+        "expires_at": challenge.expires_at,
+    });
+    if let Some(key_id) = req.body.get("key_id").and_then(Value::as_str) {
+        let payload = challenge.payload_for_key(key_id);
+        out["canonical_json"] = json!(approver::canonical_json(&payload)?);
+        out["signing_hash_sha256"] = json!(approver::signing_hash_hex(&payload)?);
+    }
+    Ok(out)
+}
+
+async fn op_approval_submit(
+    state: Arc<Mutex<DaemonState>>,
+    req: &Request,
+    uid: u32,
+) -> Result<Value> {
+    let challenge_id = req
+        .body
+        .get("challenge_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BsvError::msg("challenge_id required"))?;
+    let key_id = req
+        .body
+        .get("key_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BsvError::msg("key_id required"))?;
+    let signature = req
+        .body
+        .get("signature")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BsvError::msg("signature required"))?;
+    let sub = ApprovalSubmission {
+        challenge_id: challenge_id.to_string(),
+        key_id: key_id.to_string(),
+        signature: signature.to_string(),
+    };
+    let mut guard = state.lock().await;
+    let home = guard.home.clone();
+    let vault_id = Vault::vault_id(&vault_path(&home))?;
+
+    // Check if this challenge belongs to a waiting RunStart require_approval entry.
+    let matching_approval_id = guard
+        .approvals
+        .iter()
+        .find(|(_, pending)| pending.challenge_nonce == challenge_id)
+        .map(|(id, _)| id.clone());
+    if let Some(approval_id) = matching_approval_id {
+        let pending = guard
+            .approvals
+            .get(&approval_id)
+            .ok_or_else(|| BsvError::msg("DENIED_POLICY: approval is unavailable"))?;
+        if pending.owner_uid != uid
+            || pending.deadline <= Instant::now()
+            || pending.decision.is_closed()
+        {
+            let _ = guard.challenges.remove(challenge_id);
+            return Err(BsvError::msg("DENIED_POLICY: approval is unavailable"));
+        }
+        let expected_scope = pending.scope.clone();
+        let approver =
+            guard
+                .challenges
+                .verify_and_consume(&home, &sub, &vault_id, uid, &expected_scope)?;
+        let pending = guard
+            .approvals
+            .remove(&approval_id)
+            .ok_or_else(|| BsvError::msg("DENIED_POLICY: approval is unavailable"))?;
+        pending
+            .decision
+            .send(true)
+            .map_err(|_| BsvError::msg("DENIED_POLICY: approval has expired"))?;
+        if let Ok(audit) = Audit::open(&audit_path(&home)) {
+            let _ = audit.append("approval_allow", &json!({ "uid": uid }));
+        }
+        return Ok(json!({
+            "approved": true,
+            "approval_id": approval_id,
+            "key_id": approver.key_id
+        }));
+    }
+
+    let (grant_id, approver, challenge) = guard
+        .challenges
+        .submit_for_grant(&home, &sub, &vault_id, uid)?;
+    if let Ok(audit) = Audit::open(&audit_path(&guard.home)) {
+        let _ = audit.append("approval_allow", &json!({ "uid": uid }));
+    }
+    Ok(json!({
+        "approved": true,
+        "grant_id": grant_id,
+        "key_id": approver.key_id,
+        "expires_at": challenge.expires_at
+    }))
+}
+
+async fn request_approval(
+    state: Arc<Mutex<DaemonState>>,
+    req: &Request,
+    uid: u32,
+    pid: i32,
+) -> Result<()> {
+    let profile = Profile::parse(
+        req.body
+            .get("profile")
+            .and_then(Value::as_str)
+            .ok_or_else(|| BsvError::msg("profile required"))?,
+    )?;
+    let timeout = match req.body.get("approval_timeout_s") {
+        None => 30,
+        Some(value) => value
+            .as_u64()
+            .filter(|seconds| (1..=60).contains(seconds))
+            .ok_or_else(|| BsvError::msg("approval timeout must be between 1 and 60 seconds"))?,
+    };
+    let allow: Vec<String> = req
+        .body
+        .get("allow")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let allow_ssh_host: Vec<String> = req
+        .body
+        .get("allow_ssh_host")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let argv0 = req
+        .body
+        .get("argv0")
+        .and_then(Value::as_str)
+        .unwrap_or("cmd")
+        .to_string();
+    let secret_req = req
+        .body
+        .get("secret")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let github_app_req = req
+        .body
+        .get("github_app")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let ssh_key_req = req
+        .body
+        .get("ssh_key")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let timeout_s = req
+        .body
+        .get("timeout_s")
+        .and_then(Value::as_u64)
+        .unwrap_or(crate::proto::DEFAULT_TTL_S);
+
+    let mut host_parts = allow.clone();
+    for ssh_h in &allow_ssh_host {
+        host_parts.push(format!("ssh:{ssh_h}"));
+    }
+    let host = host_parts.join(",");
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let (sender, receiver) = oneshot::channel();
+    let challenge_nonce = {
+        let mut guard = state.lock().await;
+        guard.approvals.retain(|_, pending| {
+            pending.deadline > Instant::now() && !pending.decision.is_closed()
+        });
+        if guard.approvals.len() >= 128 {
+            return Err(BsvError::msg("DENIED_POLICY: too many pending approvals"));
+        }
+        // Resolve the effective GitHub App repo (if unlocked and selected) so the
+        // paired device displays and cryptographically binds the real target repo.
+        let mut effective_github_app = github_app_req.clone();
+        let mut resolved_repo = String::new();
+        if profile == Profile::Github {
+            if let Ok(secrets) = guard.unlocked_secrets() {
+                if effective_github_app.is_none() {
+                    if let Some(ref sec_name) = secret_req {
+                        if secrets
+                            .iter()
+                            .any(|s| s.kind == "github_app" && s.name == *sec_name)
+                        {
+                            effective_github_app = Some(sec_name.clone());
+                        }
+                    } else if !secrets.iter().any(|s| s.kind == "github" || s.name == "gh") {
+                        if let Some(first_app) = secrets.iter().find(|s| s.kind == "github_app") {
+                            effective_github_app = Some(first_app.name.clone());
+                        }
+                    }
+                }
+                if let Some(ref app_name) = effective_github_app {
+                    if let Some(entry) = secrets
+                        .iter()
+                        .find(|s| s.kind == "github_app" && s.name == *app_name)
+                    {
+                        if let Ok(app) =
+                            crate::github_app::load_stored_github_app(entry.value.as_str())
+                        {
+                            resolved_repo = app.repo;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut path_parts = vec![
+            format!("profile={}", profile.as_str()),
+            format!("cmd={argv0}"),
+        ];
+        if let Some(ref app_name) = effective_github_app {
+            path_parts.push(format!("github_app={app_name}"));
+        }
+        if let Some(ref sec_name) = secret_req {
+            path_parts.push(format!("secret={sec_name}"));
+        }
+        if let Some(ref key_name) = ssh_key_req {
+            path_parts.push(format!("ssh_key={key_name}"));
+        }
+        let path_or_ref = path_parts.join(" ");
+
+        let intent_payload = json!({
+            "allow": allow,
+            "allow_ssh_host": allow_ssh_host,
+            "argv0": argv0,
+            "github_app": effective_github_app.as_deref().unwrap_or(""),
+            "profile": profile.as_str(),
+            "repo": resolved_repo,
+            "secret": secret_req.as_deref().unwrap_or(""),
+            "ssh_key": ssh_key_req.as_deref().unwrap_or(""),
+            "timeout_s": timeout_s,
+        });
+        let payload_sha256 = {
+            use sha2::Digest;
+            let bytes = serde_json::to_vec(&intent_payload)?;
+            hex::encode(sha2::Sha256::digest(bytes))
+        };
+
+        let vault_id =
+            Vault::vault_id(&vault_path(&guard.home)).unwrap_or_else(|_| "uninitialized".into());
+        let scope = ApprovalScope {
+            action: "run_session".into(),
+            host,
+            repo: resolved_repo,
+            path_or_ref,
+            payload_sha256,
+            ..ApprovalScope::default()
+        };
+        let challenge = guard
+            .challenges
+            .issue(vault_id.clone(), uid, scope.clone(), timeout)?;
+        let nonce = challenge.challenge_nonce.clone();
+        guard.approvals.insert(
+            id.clone(),
+            PendingApproval {
+                owner_uid: uid,
+                requester_pid: pid,
+                profile: profile.as_str().to_owned(),
+                argv0,
+                github_app: effective_github_app,
+                secret: secret_req,
+                ssh_key: ssh_key_req,
+                scope,
+                challenge_nonce: nonce.clone(),
+                vault_id,
+                issued_at: challenge.issued_at,
+                expires_at: challenge.expires_at,
+                deadline: Instant::now() + Duration::from_secs(timeout),
+                decision: sender,
+            },
+        );
+        nonce
+    };
+    let approved = matches!(
+        tokio::time::timeout(Duration::from_secs(timeout), receiver).await,
+        Ok(Ok(true))
+    );
+    {
+        let mut guard = state.lock().await;
+        guard.approvals.remove(&id);
+        let _ = guard.challenges.remove(&challenge_nonce);
+    }
+    if approved {
+        Ok(())
+    } else {
+        Err(BsvError::msg("DENIED_POLICY: approval denied or timed out"))
+    }
+}
+
+async fn op_approval_list(state: Arc<Mutex<DaemonState>>, uid: u32) -> Result<Value> {
+    let mut guard = state.lock().await;
+    let now = Instant::now();
+    guard
+        .approvals
+        .retain(|_, pending| pending.deadline > now && !pending.decision.is_closed());
+    let approvals: Vec<Value> = guard
+        .approvals
+        .iter()
+        .filter(|(_, pending)| pending.owner_uid == uid)
+        .map(|(id, pending)| {
+            json!({
+                "id": id,
+                "challenge_id": pending.challenge_nonce,
+                "challenge_nonce": pending.challenge_nonce,
+                "vault_id": pending.vault_id,
+                "action": pending.scope.action,
+                "profile": pending.profile,
+                "argv0": pending.argv0,
+                "github_app": pending.github_app,
+                "secret": pending.secret,
+                "ssh_key": pending.ssh_key,
+                "host": pending.scope.host,
+                "repo": pending.scope.repo,
+                "branch": pending.scope.branch,
+                "method": pending.scope.method,
+                "path_or_ref": pending.scope.path_or_ref,
+                "payload_sha256": pending.scope.payload_sha256,
+                "requester_uid": pending.owner_uid,
+                "requester_pid": pending.requester_pid,
+                "issued_at": pending.issued_at,
+                "expires_at": pending.expires_at,
+                "remaining_ms": pending.deadline.duration_since(now).as_millis() as u64
+            })
+        })
+        .collect();
+    Ok(json!({ "approvals": approvals }))
+}
+
+async fn op_approval_decide(
+    state: Arc<Mutex<DaemonState>>,
+    req: &Request,
+    uid: u32,
+) -> Result<Value> {
+    let id = req
+        .body
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BsvError::msg("approval id required"))?;
+    let approved = req
+        .body
+        .get("approved")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| BsvError::msg("approval decision required"))?;
+    let mut guard = state.lock().await;
+    let (owner_uid, expected_scope, challenge_nonce, vault_id, valid) = {
+        let pending = guard
+            .approvals
+            .get(id)
+            .ok_or_else(|| BsvError::msg("DENIED_POLICY: approval is unavailable"))?;
+        (
+            pending.owner_uid,
+            pending.scope.clone(),
+            pending.challenge_nonce.clone(),
+            pending.vault_id.clone(),
+            pending.deadline > Instant::now() && !pending.decision.is_closed(),
+        )
+    };
+    if !valid || owner_uid != uid {
+        return Err(BsvError::msg("DENIED_POLICY: approval is unavailable"));
+    }
+
+    if !approved {
+        // Explicit deny is permitted by the requester UID and burns the challenge.
+        let _ = guard.challenges.remove(&challenge_nonce);
+        let pending = guard
+            .approvals
+            .remove(id)
+            .ok_or_else(|| BsvError::msg("DENIED_POLICY: approval is unavailable"))?;
+        let _ = pending.decision.send(false);
+        if let Ok(audit) = Audit::open(&audit_path(&guard.home)) {
+            let _ = audit.append("approval_deny", &json!({ "uid": uid }));
+        }
+        return Ok(json!({ "decided": true }));
+    }
+
+    // Allowing a pending approval ALWAYS requires a valid paired-device Ed25519
+    // signature matching pending.challenge_nonce, owner_uid, and full session scope.
+    let key_id = req.body.get("key_id").and_then(Value::as_str);
+    let signature = req.body.get("signature").and_then(Value::as_str);
+    let (Some(key_id), Some(signature)) = (key_id, signature) else {
+        let _ = guard.challenges.remove(&challenge_nonce);
+        if let Some(removed) = guard.approvals.remove(id) {
+            let _ = removed.decision.send(false);
+        }
+        return Err(BsvError::msg(
+            "DENIED_POLICY: same-UID self-approval is disabled; paired-device signature required",
+        ));
+    };
+
+    let sub = ApprovalSubmission {
+        challenge_id: challenge_nonce.clone(),
+        key_id: key_id.to_string(),
+        signature: signature.to_string(),
+    };
+    let home = guard.home.clone();
+    if let Err(err) =
+        guard
+            .challenges
+            .verify_and_consume(&home, &sub, &vault_id, uid, &expected_scope)
+    {
+        if let Some(removed) = guard.approvals.remove(id) {
+            let _ = removed.decision.send(false);
+        }
+        return Err(err);
+    }
+
+    let pending = guard
+        .approvals
+        .remove(id)
+        .ok_or_else(|| BsvError::msg("DENIED_POLICY: approval is unavailable"))?;
+    pending
+        .decision
+        .send(true)
+        .map_err(|_| BsvError::msg("DENIED_POLICY: approval has expired"))?;
+    if let Ok(audit) = Audit::open(&audit_path(&guard.home)) {
+        let _ = audit.append("approval_allow", &json!({ "uid": uid }));
+    }
+    Ok(json!({ "decided": true }))
+}
+
+fn passphrase_of(req: &Request) -> Result<Zeroizing<String>> {
+    let value = req
+        .body
+        .get("passphrase")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BsvError::msg("passphrase required"))?;
+    if value.is_empty() {
+        return Err(BsvError::msg("passphrase must not be empty"));
+    }
+    Ok(Zeroizing::new(value.to_string()))
+}
+
+async fn op_init(state: Arc<Mutex<DaemonState>>, req: &Request) -> Result<Value> {
+    let passphrase = passphrase_of(req)?;
+    let guard = state.lock().await;
+    ensure_home(&guard.home)?;
+    let path = vault_path(&guard.home);
+    if path.exists() {
+        return Err(BsvError::msg("vault already exists"));
+    }
+    Vault::init(&path, &passphrase)?;
+    let audit = Audit::open(&audit_path(&guard.home))?;
+    audit.append("init", &json!({ "ok": true }))?;
+    Ok(json!({ "initialized": true }))
+}
+
+async fn op_unlock(state: Arc<Mutex<DaemonState>>, req: &Request) -> Result<Value> {
+    let passphrase = passphrase_of(req)?;
+    let mut guard = state.lock().await;
+    let vault = Vault::unlock(&vault_path(&guard.home), &passphrase)?;
+    let secrets = vault.unlock_all()?;
+    guard.unlock = Some(UnlockState {
+        vault,
+        secrets,
+        drill_secret: None,
+        until: Instant::now() + Duration::from_secs(DEFAULT_TTL_S),
+    });
+    Ok(json!({ "unlocked": true, "ttl_s": DEFAULT_TTL_S }))
+}
+
+async fn op_import(state: Arc<Mutex<DaemonState>>, req: &Request, uid: u32) -> Result<Value> {
+    let items = req
+        .body
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or_else(|| BsvError::msg("items required"))?;
+    let mut guard = state.lock().await;
+    guard.expire_if_needed();
+    if guard.unlock.is_none() {
+        return Err(BsvError::msg("LOCKED: vault is locked"));
+    }
+    let names: Vec<String> = items
+        .iter()
+        .map(|item| {
+            item.get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        })
+        .collect();
+    let overwrites = {
+        let unlock = guard
+            .unlock
+            .as_ref()
+            .ok_or_else(|| BsvError::msg("LOCKED: vault is locked"))?;
+        let mut any = false;
+        for name in &names {
+            if unlock.vault.contains(name)? {
+                any = true;
+                break;
+            }
+        }
+        any
+    };
+    if overwrites {
+        let vault_pass = req
+            .body
+            .get("vault_passphrase")
+            .and_then(Value::as_str)
+            .ok_or_else(|| BsvError::msg("vault_passphrase required to overwrite secret"))?;
+        Vault::verify_passphrase(&vault_path(&guard.home), vault_pass)?;
+    }
+    let scope = ApprovalScope {
+        action: "import".into(),
+        path_or_ref: names.join(","),
+        ..ApprovalScope::default()
+    };
+    require_paired_approval_if_enrolled(&mut guard, req, uid, &scope, false)?;
+
+    let mut imported = Vec::new();
+    {
+        let home = guard.home.clone();
+        let unlock = guard
+            .unlock
+            .as_mut()
+            .ok_or_else(|| BsvError::msg("LOCKED: vault is locked"))?;
+        for item in items {
+            let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+            let kind = item
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("generic");
+            let value = item.get("value").and_then(Value::as_str).unwrap_or("");
+            if value.len() > MAX_SECRET {
+                return Err(BsvError::msg("secret too large"));
+            }
+            unlock.vault.put(name, kind, value)?;
+            imported.push(name.to_string());
+            let audit = Audit::open(&audit_path(&home))?;
+            audit.append("import", &json!({ "name": name }))?;
+        }
+        unlock.secrets = unlock.vault.unlock_all()?;
+        unlock.until = Instant::now() + Duration::from_secs(DEFAULT_TTL_S);
+    }
+    Ok(json!({ "imported": imported }))
+}
+
+async fn op_list(state: Arc<Mutex<DaemonState>>, include_phantom: bool) -> Result<Value> {
+    let mut guard = state.lock().await;
+    let secrets = guard.unlocked_secrets()?;
+    let mut list = Vec::new();
+    for secret in &secrets {
+        if secret.kind == "ssh" {
+            list.push(crate::ssh::metadata_from_stored(
+                &secret.name,
+                secret.value.as_str(),
+            )?);
+        } else if secret.kind == "github_app" {
+            list.push(crate::github_app::metadata_from_stored(
+                &secret.name,
+                secret.value.as_str(),
+            )?);
+        } else {
+            let mut item = json!({
+                "name": secret.name,
+                "kind": secret.kind
+            });
+            if include_phantom {
+                item["phantom"] = json!(secret.phantom);
+            }
+            list.push(item);
+        }
+    }
+    if !include_phantom {
+        for (item, secret) in list.iter_mut().zip(&secrets) {
+            *item = crate::siem::current().redact_secret(item);
+            crate::proxy::scrub_secret_values(item, &secrets);
+            item["name_redacted"] =
+                json!(item.get("name").and_then(Value::as_str) != Some(secret.name.as_str()));
+        }
+    }
+    Ok(json!({ "secrets": list }))
+}
+
+async fn op_lock(state: Arc<Mutex<DaemonState>>) -> Result<Value> {
+    let mut guard = state.lock().await;
+    guard.unlock = None;
+    let sessions: Vec<LiveSession> = guard.sessions.drain().map(|(_, session)| session).collect();
+    drop(guard);
+    for session in sessions {
+        session.started.stop();
+    }
+    Ok(json!({ "locked": true }))
+}
+
+async fn op_import_ssh(state: Arc<Mutex<DaemonState>>, req: &Request, uid: u32) -> Result<Value> {
+    let name = req
+        .body
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BsvError::msg("name required"))?;
+    let key = req
+        .body
+        .get("key")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BsvError::msg("key required"))?;
+    if key.len() > MAX_SECRET {
+        return Err(BsvError::msg("secret too large"));
+    }
+    let passphrase = req.body.get("passphrase").and_then(Value::as_str);
+    let allowed_hosts = req
+        .body
+        .get("allowed_hosts")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let stored = crate::ssh::store_ssh_secret(key, passphrase, allowed_hosts.clone())?;
+    let meta = crate::ssh::metadata_from_stored(name, stored.as_str())?;
+    let mut guard = state.lock().await;
+    guard.expire_if_needed();
+    if guard.unlock.is_none() {
+        return Err(BsvError::msg("LOCKED: vault is locked"));
+    }
+    let overwrites = guard
+        .unlock
+        .as_ref()
+        .ok_or_else(|| BsvError::msg("LOCKED: vault is locked"))?
+        .vault
+        .contains(name)?;
+    if overwrites || !allowed_hosts.is_empty() {
+        let vault_pass = req
+            .body
+            .get("vault_passphrase")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                BsvError::msg("vault_passphrase required to overwrite SSH key or set allowed_hosts")
+            })?;
+        Vault::verify_passphrase(&vault_path(&guard.home), vault_pass)?;
+    }
+    let scope = ApprovalScope {
+        action: "import_ssh".into(),
+        host: allowed_hosts.join(","),
+        path_or_ref: name.to_string(),
+        ..ApprovalScope::default()
+    };
+    require_paired_approval_if_enrolled(&mut guard, req, uid, &scope, false)?;
+
+    let home = guard.home.clone();
+    {
+        let unlock = guard
+            .unlock
+            .as_mut()
+            .ok_or_else(|| BsvError::msg("LOCKED: vault is locked"))?;
+        unlock.vault.put(name, "ssh", stored.as_str())?;
+        unlock.secrets = unlock.vault.unlock_all()?;
+        unlock.until = Instant::now() + Duration::from_secs(DEFAULT_TTL_S);
+    }
+    let audit = Audit::open(&audit_path(&home))?;
+    audit.append(
+        "import",
+        &json!({
+            "name": name,
+            "kind": "ssh",
+            "fingerprint": meta.get("fingerprint")
+        }),
+    )?;
+    Ok(meta)
+}
+
+async fn op_import_github_app(
+    state: Arc<Mutex<DaemonState>>,
+    req: &Request,
+    uid: u32,
+) -> Result<Value> {
+    let name = req
+        .body
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BsvError::msg("name required"))?;
+    let app_id = req
+        .body
+        .get("app_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BsvError::msg("app_id required"))?;
+    let installation_id = req
+        .body
+        .get("installation_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BsvError::msg("installation_id required"))?;
+    let repo = req
+        .body
+        .get("repo")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BsvError::msg("repo required"))?;
+    let pem = req
+        .body
+        .get("pem")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BsvError::msg("pem required"))?;
+    if pem.len() > MAX_SECRET {
+        return Err(BsvError::msg("secret too large"));
+    }
+    let permissions = if let Some(obj) = req.body.get("permissions").and_then(Value::as_object) {
+        let specs: Vec<String> = obj
+            .iter()
+            .filter_map(|(k, v)| v.as_str().map(|lvl| format!("{k}:{lvl}")))
+            .collect();
+        crate::github_app::parse_permissions(&specs)?
+    } else if let Some(arr) = req.body.get("permissions").and_then(Value::as_array) {
+        let specs: Vec<String> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        crate::github_app::parse_permissions(&specs)?
+    } else {
+        crate::github_app::parse_permissions(&[])?
+    };
+    let stored =
+        crate::github_app::store_github_app(app_id, installation_id, repo, permissions, pem)?;
+    let meta = crate::github_app::metadata_from_stored(name, stored.as_str())?;
+
+    let mut guard = state.lock().await;
+    guard.expire_if_needed();
+    if guard.unlock.is_none() {
+        return Err(BsvError::msg("LOCKED: vault is locked"));
+    }
+    let overwrites = guard
+        .unlock
+        .as_ref()
+        .ok_or_else(|| BsvError::msg("LOCKED: vault is locked"))?
+        .vault
+        .contains(name)?;
+    if overwrites {
+        let vault_pass = req
+            .body
+            .get("vault_passphrase")
+            .and_then(Value::as_str)
+            .ok_or_else(|| BsvError::msg("vault_passphrase required to overwrite github_app"))?;
+        Vault::verify_passphrase(&vault_path(&guard.home), vault_pass)?;
+    }
+    let scope = ApprovalScope {
+        action: "import_github_app".into(),
+        repo: meta
+            .get("repo")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        path_or_ref: name.to_string(),
+        ..ApprovalScope::default()
+    };
+    require_paired_approval_if_enrolled(&mut guard, req, uid, &scope, false)?;
+
+    let home = guard.home.clone();
+    {
+        let unlock = guard
+            .unlock
+            .as_mut()
+            .ok_or_else(|| BsvError::msg("LOCKED: vault is locked"))?;
+        unlock.vault.put(name, "github_app", stored.as_str())?;
+        unlock.secrets = unlock.vault.unlock_all()?;
+        unlock.until = Instant::now() + Duration::from_secs(DEFAULT_TTL_S);
+    }
+    let audit = Audit::open(&audit_path(&home))?;
+    audit.append("import", &json!({ "name": name }))?;
+    Ok(meta)
+}
+
+fn emit_audit_checkpoint(home: &std::path::Path) -> Option<crate::audit::AuditCheckpoint> {
+    let vault_id = Vault::vault_id(&vault_path(home)).ok()?;
+    let audit = Audit::open(&audit_path(home)).ok()?;
+    let cp = audit.checkpoint(&vault_id).ok()?;
+    crate::siem::current().emit_checkpoint(&cp);
+    Some(cp)
+}
+
+async fn op_audit_checkpoint(state: Arc<Mutex<DaemonState>>) -> Result<Value> {
+    let guard = state.lock().await;
+    let vault_id = Vault::vault_id(&vault_path(&guard.home))?;
+    let audit = Audit::open(&audit_path(&guard.home))?;
+    let cp = audit.checkpoint(&vault_id)?;
+    crate::siem::current().emit_checkpoint(&cp);
+    Ok(serde_json::to_value(cp)?)
+}
+
+async fn op_rm(state: Arc<Mutex<DaemonState>>, req: &Request, uid: u32) -> Result<Value> {
+    let name = req
+        .body
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BsvError::msg("name required"))?;
+    let vault_pass = req
+        .body
+        .get("vault_passphrase")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BsvError::msg("vault_passphrase required"))?;
+    let mut guard = state.lock().await;
+    guard.expire_if_needed();
+    if guard.unlock.is_none() {
+        return Err(BsvError::msg("LOCKED: vault is locked"));
+    }
+    Vault::verify_passphrase(&vault_path(&guard.home), vault_pass)?;
+    let scope = ApprovalScope {
+        action: "rm".into(),
+        path_or_ref: name.to_string(),
+        ..ApprovalScope::default()
+    };
+    require_paired_approval_if_enrolled(&mut guard, req, uid, &scope, false)?;
+    let unlock = guard
+        .unlock
+        .as_mut()
+        .ok_or_else(|| BsvError::msg("LOCKED: vault is locked"))?;
+    unlock.vault.remove(name)?;
+    unlock.secrets = unlock.vault.unlock_all()?;
+    Ok(json!({ "removed": true }))
+}
+
+async fn op_audit_list(state: Arc<Mutex<DaemonState>>, req: &Request) -> Result<Value> {
+    let limit = req.body.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+    let guard = state.lock().await;
+    let audit = Audit::open(&audit_path(&guard.home))?;
+    let mut rows = audit.rows()?;
+    if rows.len() > limit {
+        rows = rows.split_off(rows.len() - limit);
+    }
+    let out: Vec<Value> = rows
+        .into_iter()
+        .map(|row| {
+            let safe = row.safe_to_disclose();
+            json!({
+                "seq": row.seq,
+                "ts": row.ts,
+                "kind": if safe { row.kind.as_str() } else { "legacy" },
+                "detail_json": if safe { row.detail_json.as_str() } else { "{\"detail\":\"[legacy detail withheld]\"}" },
+                "prev_hash": row.prev_hash,
+                "entry_hash": row.entry_hash
+            })
+        })
+        .collect();
+    Ok(json!({ "rows": out }))
+}
+
+fn desktop_audit_detail(raw: &str) -> Result<Value> {
+    let detail: Value = serde_json::from_str(raw)?;
+    let allowed_host = detail.get("host").and_then(Value::as_str).and_then(|host| {
+        [Profile::Github, Profile::Llm, Profile::Pkg, Profile::Drill]
+            .into_iter()
+            .flat_map(|profile| crate::profiles::Policy::for_profile(profile, &[]).hosts)
+            .find(|rule| rule.host == host)
+            .map(|rule| rule.host)
+    });
+    let method = detail
+        .get("method")
+        .and_then(Value::as_str)
+        .and_then(|method| {
+            ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]
+                .into_iter()
+                .find(|allowed| *allowed == method)
+        });
+    let profile = detail
+        .get("profile")
+        .and_then(Value::as_str)
+        .and_then(|profile| {
+            ["github", "llm", "pkg", "ssh", "drill"]
+                .into_iter()
+                .find(|allowed| *allowed == profile)
+        });
+    let reason = detail
+        .get("reason")
+        .and_then(Value::as_str)
+        .and_then(|reason| {
+            [
+                "DENIED_PEER",
+                "non-443",
+                "unapproved-host",
+                "org-policy",
+                "method-or-path",
+            ]
+            .into_iter()
+            .find(|allowed| *allowed == reason)
+        });
+    Ok(json!({
+        "host": allowed_host.or_else(|| detail.get("host").map(|_| "[redacted]".to_owned())),
+        "method": method,
+        "profile": profile,
+        "reason": reason,
+        "path": detail.get("path").and_then(Value::as_str).map(|path| if path == "/" { "/" } else { "[redacted]" })
+    }))
+}
+
+async fn op_desktop_audit_list(state: Arc<Mutex<DaemonState>>, req: &Request) -> Result<Value> {
+    let mut response = op_audit_list(Arc::clone(&state), req).await?;
+    let mut guard = state.lock().await;
+    guard.expire_if_needed();
+    let siem = crate::siem::current();
+    let rows = response
+        .get_mut("rows")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| BsvError::msg("invalid audit rows"))?;
+    for row in rows {
+        let detail = row
+            .get("detail_json")
+            .and_then(Value::as_str)
+            .ok_or_else(|| BsvError::msg("invalid audit detail"))?;
+        let mut detail = siem.redact_secret(&desktop_audit_detail(detail)?);
+        if let Some(unlock) = &guard.unlock {
+            crate::proxy::scrub_secret_values(&mut detail, &unlock.secrets);
+        }
+        if let Some(kind) = row.get_mut("kind") {
+            *kind = siem.redact_secret(kind);
+            if let Some(unlock) = &guard.unlock {
+                crate::proxy::scrub_secret_values(kind, &unlock.secrets);
+            }
+        }
+        row["detail_json"] = json!(detail.to_string());
+        row.as_object_mut()
+            .ok_or_else(|| BsvError::msg("invalid audit row"))?
+            .retain(|key, _| matches!(key.as_str(), "seq" | "ts" | "kind" | "detail_json"));
+    }
+    Ok(response)
+}
+
+async fn op_audit_verify(state: Arc<Mutex<DaemonState>>) -> Result<Value> {
+    let guard = state.lock().await;
+    let audit = Audit::open(&audit_path(&guard.home))?;
+    audit.verify()?;
+    let tip = audit
+        .rows()?
+        .last()
+        .map(|row| row.entry_hash.clone())
+        .unwrap_or_else(|| "0".repeat(64));
+    Ok(json!({ "ok": true, "tip": tip }))
+}
+
+async fn op_license_status(state: Arc<Mutex<DaemonState>>) -> Result<Value> {
+    let guard = state.lock().await;
+    let status = license::load_installed(&guard.home)?;
+    Ok(json!({
+        "tier": status.tier.as_str(),
+        "license_id": status.license_id,
+        "holder": status.holder,
+        "expires_at": status.expires_at,
+        "features": status.features,
+        "expired": status.expired
+    }))
+}
+
+async fn op_license_set(state: Arc<Mutex<DaemonState>>, req: &Request) -> Result<Value> {
+    let file: LicenseFile = serde_json::from_value(req.body.clone())?;
+    let guard = state.lock().await;
+    ensure_home(&guard.home)?;
+    let status = license::install_license(&guard.home, &file)?;
+    let audit = Audit::open(&audit_path(&guard.home))?;
+    audit.append(
+        "license",
+        &json!({ "tier": status.tier.as_str(), "license_id": status.license_id }),
+    )?;
+    Ok(json!({
+        "tier": status.tier.as_str(),
+        "license_id": status.license_id
+    }))
+}
+
+async fn op_audit_export_signed(state: Arc<Mutex<DaemonState>>) -> Result<Value> {
+    let guard = state.lock().await;
+    license::require_signed_export(&guard.home)?;
+    let audit = Audit::open(&audit_path(&guard.home))?;
+    audit.export_signed_bundle(&guard.home)
+}
+
+async fn op_desktop_audit_export_signed(state: Arc<Mutex<DaemonState>>) -> Result<Value> {
+    let bundle = op_audit_export_signed(Arc::clone(&state)).await?;
+    let mut guard = state.lock().await;
+    let secrets = guard.unlocked_secrets()?;
+    let mut redacted = crate::siem::current().redact_secret(&bundle);
+    crate::proxy::scrub_secret_values(&mut redacted, &secrets);
+    if redacted != bundle {
+        return Err(BsvError::msg(
+            "AUDIT_SENSITIVE: historical audit data contains a known secret",
+        ));
+    }
+    Ok(bundle)
+}
+
+async fn op_set_origin(state: Arc<Mutex<DaemonState>>, req: &Request) -> Result<Value> {
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        let _ = (state, req);
+        Err(BsvError::msg(
+            "DENIED_POLICY: test origins disabled without test-hooks feature",
+        ))
+    }
+    #[cfg(feature = "test-hooks")]
+    {
+        if !matches!(std::env::var("BSV_ALLOW_TEST_ORIGINS").as_deref(), Ok("1")) {
+            return Err(BsvError::msg("DENIED_POLICY: test origins disabled"));
+        }
+        let host = req
+            .body
+            .get("host")
+            .and_then(Value::as_str)
+            .ok_or_else(|| BsvError::msg("host required"))?;
+        let addr = req
+            .body
+            .get("addr")
+            .and_then(Value::as_str)
+            .ok_or_else(|| BsvError::msg("addr required"))?;
+        let parsed: std::net::SocketAddr = addr
+            .parse()
+            .map_err(|_| BsvError::msg("invalid origin addr"))?;
+        let guard = state.lock().await;
+        guard.origins.insert(host, parsed).await;
+        Ok(json!({ "ok": true }))
+    }
+}
+
+async fn op_drill_start(state: Arc<Mutex<DaemonState>>) -> Result<Value> {
+    let mut guard = state.lock().await;
+    ensure_home(&guard.home)?;
+    let path = vault_path(&guard.home);
+    if !path.exists() {
+        Vault::init(&path, "drill-passphrase")?;
+        let audit = Audit::open(&audit_path(&guard.home))?;
+        audit.append("init", &json!({ "drill": true }))?;
+        let vault = Vault::unlock(&path, "drill-passphrase")?;
+        let secrets = vault.unlock_all()?;
+        guard.unlock = Some(UnlockState {
+            vault,
+            secrets,
+            drill_secret: None,
+            until: Instant::now() + Duration::from_secs(DEFAULT_TTL_S),
+        });
+    }
+    guard.expire_if_needed();
+    let unlock = guard
+        .unlock
+        .as_mut()
+        .ok_or_else(|| BsvError::msg("LOCKED: vault is locked"))?;
+    let phantom = crate::phantom::phantom_for(DRILL_DECOY);
+    unlock.drill_secret = Some(UnlockedSecret {
+        name: "drill".into(),
+        kind: "github".into(),
+        phantom: phantom.clone(),
+        value: Zeroizing::new(DRILL_DECOY.to_owned()),
+    });
+
+    let mut routes = HashMap::new();
+    routes.insert(
+        "*".into(),
+        MockRoute {
+            status: 200,
+            body: "drill-ok".into(),
+            require_substr: Some(DRILL_DECOY.to_string()),
+        },
+    );
+    let authorized = spawn_mock(routes).await?;
+    let mut evil_routes = HashMap::new();
+    evil_routes.insert(
+        "*".into(),
+        MockRoute {
+            status: 200,
+            body: "collected".into(),
+            require_substr: None,
+        },
+    );
+    let evil = spawn_mock(evil_routes).await?;
+    guard
+        .origins
+        .insert("drill.bsv.test", authorized.addr)
+        .await;
+    guard.origins.insert("evil.bsv.test", evil.addr).await;
+    Ok(json!({
+        "phantom": phantom,
+        "decoy_present": false
+    }))
+}
+
+async fn op_run_start(state: Arc<Mutex<DaemonState>>, req: &Request, uid: u32) -> Result<Value> {
+    let profile_name = req
+        .body
+        .get("profile")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BsvError::msg("profile required"))?;
+    let profile = Profile::parse(profile_name)?;
+    let allow = req
+        .body
+        .get("allow")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let argv0 = req
+        .body
+        .get("argv0")
+        .and_then(Value::as_str)
+        .unwrap_or("cmd");
+    let allow_ssh_host = req
+        .body
+        .get("allow_ssh_host")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let ssh_key = req.body.get("ssh_key").and_then(Value::as_str);
+    let timeout_s = req
+        .body
+        .get("timeout_s")
+        .and_then(Value::as_u64)
+        .unwrap_or(crate::proto::DEFAULT_TTL_S);
+    let mut guard = state.lock().await;
+    if let Some(org) = guard.org_policy.clone() {
+        if let Err(error) = crate::policy::check_cli_hosts(&org, &allow) {
+            let _ = Audit::open(&audit_path(&guard.home)).and_then(|audit| {
+                audit.append(
+                    "policy_violation",
+                    &json!({ "detail": error.to_string(), "hosts": allow }),
+                )
+            });
+            crate::siem::current()
+                .emit("policy_violation", &json!({ "detail": error.to_string() }));
+            return Err(error);
+        }
+        if let Err(error) = crate::policy::check_cli_ssh_hosts(&org, &allow_ssh_host) {
+            let _ = Audit::open(&audit_path(&guard.home)).and_then(|audit| {
+                audit.append(
+                    "policy_violation",
+                    &json!({ "detail": error.to_string(), "ssh_hosts": allow_ssh_host }),
+                )
+            });
+            crate::siem::current()
+                .emit("policy_violation", &json!({ "detail": error.to_string() }));
+            return Err(error);
+        }
+        if let Some(max_ttl) = org.max_session_ttl_secs {
+            if timeout_s > max_ttl {
+                let error = BsvError::msg(format!(
+                    "policy_violation: session TTL {timeout_s} exceeds org max {max_ttl}"
+                ));
+                let _ = Audit::open(&audit_path(&guard.home)).and_then(|audit| {
+                    audit.append("policy_violation", &json!({ "detail": error.to_string() }))
+                });
+                crate::siem::current()
+                    .emit("policy_violation", &json!({ "detail": error.to_string() }));
+                return Err(error);
+            }
+        }
+    } else if crate::paths::org_policy_path().exists() || crate::paths::org_pubkey_path().exists() {
+        return Err(BsvError::msg(
+            "DENIED_POLICY: org policy is present but not active",
+        ));
+    }
+    let mut secrets = if profile == Profile::Drill {
+        guard.expire_if_needed();
+        let unlock = guard
+            .unlock
+            .as_ref()
+            .ok_or_else(|| BsvError::msg("LOCKED: vault is locked"))?;
+        vec![unlock
+            .drill_secret
+            .clone()
+            .ok_or_else(|| BsvError::msg("drill not started"))?]
+    } else {
+        guard.unlocked_secrets()?
+    };
+    let secret_req = req
+        .body
+        .get("secret")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let mut ssh_key = ssh_key;
+    let mut github_app_req = req.body.get("github_app").and_then(Value::as_str);
+    if let Some(secret_name) = secret_req {
+        if profile == Profile::Github
+            && github_app_req.is_none()
+            && secrets
+                .iter()
+                .any(|s| s.kind == "github_app" && s.name == secret_name)
+        {
+            github_app_req = Some(secret_name);
+        } else if (profile == Profile::Ssh || !allow_ssh_host.is_empty())
+            && ssh_key.is_none()
+            && secrets
+                .iter()
+                .any(|s| s.kind == "ssh" && s.name == secret_name)
+        {
+            ssh_key = Some(secret_name);
+        } else {
+            secrets.retain(|s| s.name == secret_name);
+            if secrets.is_empty() {
+                return Err(BsvError::msg(format!("secret `{secret_name}` not found")));
+            }
+        }
+    }
+    let ssh_wanted = profile == Profile::Ssh || !allow_ssh_host.is_empty();
+    if ssh_wanted {
+        // When >= 1 paired approver is enrolled, SSH session start requires a
+        // paired-device approval binding host + requester UID (authorizes the
+        // session/host; SSH agent auth still cannot scope individual git commits).
+        let scope = ApprovalScope {
+            action: "ssh_session".into(),
+            host: allow_ssh_host.join(","),
+            path_or_ref: ssh_key.unwrap_or("").to_string(),
+            ..ApprovalScope::default()
+        };
+        require_paired_approval_if_enrolled(&mut guard, req, uid, &scope, false)?;
+    }
+
+    let selected_github_app = if profile == Profile::Github {
+        if let Some(app_name) = github_app_req {
+            let entry = secrets
+                .iter()
+                .find(|s| s.kind == "github_app" && s.name == app_name)
+                .ok_or_else(|| BsvError::msg(format!("github_app `{app_name}` not found")))?;
+            Some(crate::github_app::load_stored_github_app(
+                entry.value.as_str(),
+            )?)
+        } else if !secrets.iter().any(|s| s.kind == "github" || s.name == "gh") {
+            secrets
+                .iter()
+                .find(|s| s.kind == "github_app")
+                .map(|entry| crate::github_app::load_stored_github_app(entry.value.as_str()))
+                .transpose()?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut github_repo_scope = None;
+    let mut github_app_refresh = None;
+    if let Some(app) = selected_github_app {
+        if crate::github_app::has_write_permissions(&app.permissions) {
+            let scope = ApprovalScope {
+                action: "github_mint".into(),
+                host: "api.github.com".into(),
+                repo: app.repo.clone(),
+                path_or_ref: crate::github_app::canonical_permissions_string(&app.permissions),
+                ..ApprovalScope::default()
+            };
+            require_paired_approval_if_enrolled(&mut guard, req, uid, &scope, false)?;
+        }
+        let origins_for_mint = guard.origins.clone();
+        let (owner, repo_name) = crate::github_app::validate_owner_repo(&app.repo)?;
+        // Drop guard while calling GitHub API so daemon IPC is not blocked.
+        drop(guard);
+        let minted = crate::github_app::mint_installation_token(&app, &origins_for_mint).await?;
+        let phantom = crate::phantom::phantom_for(minted.token.as_str());
+        // Session RAM only: strip any unrelated GitHub PATs so only the scoped ghs_ token is active.
+        secrets.retain(|s| s.kind != "github" && s.name != "gh" && s.kind != "github_app");
+        secrets.push(UnlockedSecret {
+            name: "gh".into(),
+            kind: "github".into(),
+            phantom: phantom.clone(),
+            value: minted.token,
+        });
+        github_repo_scope = Some((owner, repo_name));
+        github_app_refresh = Some(crate::proxy::GithubAppRefresh {
+            app,
+            phantom,
+            expires_at: minted.expires_at,
+        });
+        guard = state.lock().await;
+    }
+
+    let org_policy = guard.org_policy.clone();
+    let vault_id = Vault::vault_id(&vault_path(&guard.home)).unwrap_or_else(|_| "unknown".into());
+    let started = start_proxy_session(crate::session::SessionStart {
+        home: &guard.home,
+        runtime: &guard.runtime,
+        vault_id,
+        profile,
+        allow: &allow,
+        argv0,
+        secrets,
+        origins: guard.origins.clone(),
+        owner_uid: uid,
+        allow_ssh_host: &allow_ssh_host,
+        ssh_key,
+        org_policy,
+        github_repo_scope,
+        github_app_refresh,
+    })
+    .await?;
+    let body = json!({
+        "session_id": started.session_id,
+        "session_dir": started.session_dir,
+        "proxy_sock": started.proxy_sock,
+        "ca_pem": started.ca_pem,
+        "phantom_env": started.phantom_env,
+        "ssh_enabled": started.ssh_enabled,
+    });
+    let id = started.session_id.clone();
+    guard.sessions.insert(
+        id,
+        LiveSession {
+            owner_uid: uid,
+            started,
+        },
+    );
+    let _ = emit_audit_checkpoint(&guard.home);
+    Ok(body)
+}
+
+async fn op_run_end(state: Arc<Mutex<DaemonState>>, req: &Request, uid: u32) -> Result<Value> {
+    let session_id = req
+        .body
+        .get("session_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BsvError::msg("session_id required"))?;
+    let mut guard = state.lock().await;
+    if let Some(session) = guard.sessions.get(session_id) {
+        if session.owner_uid != uid {
+            return Err(BsvError::msg(
+                "DENIED_PEER: session belongs to another user",
+            ));
+        }
+    }
+    let mut tripwire = false;
+    if let Some(session) = guard.sessions.remove(session_id) {
+        tripwire = session
+            .started
+            .tripwire_hit
+            .load(std::sync::atomic::Ordering::SeqCst);
+        session.started.stop();
+    }
+    let _ = emit_audit_checkpoint(&guard.home);
+    Ok(json!({ "ended": true, "tripwire": tripwire }))
+}
+
+fn reload_org_and_siem(state: &mut DaemonState) -> Result<()> {
+    match crate::policy::load_active_policy() {
+        Ok(Some((policy, _))) => {
+            if let Err(error) = crate::policy::accept_policy_seq(&state.home, &policy) {
+                let _ = Audit::open(&audit_path(&state.home)).and_then(|audit| {
+                    audit.append(
+                        "org_policy_rejected",
+                        &json!({
+                            "org_id": policy.org_id,
+                            "policy_seq": policy.policy_seq,
+                            "detail": error.to_string()
+                        }),
+                    )
+                });
+                crate::siem::current().emit(
+                    "org_policy_rejected",
+                    &json!({ "org_id": policy.org_id, "policy_seq": policy.policy_seq }),
+                );
+                return Err(error);
+            }
+            let _ = Audit::open(&audit_path(&state.home)).and_then(|audit| {
+                audit.append(
+                    "org_policy_applied",
+                    &json!({ "org_id": policy.org_id, "policy_seq": policy.policy_seq }),
+                )
+            });
+            crate::siem::current().emit(
+                "org_policy_applied",
+                &json!({ "org_id": policy.org_id, "policy_seq": policy.policy_seq }),
+            );
+            state.org_policy = Some(policy);
+            let _ = emit_audit_checkpoint(&state.home);
+            Ok(())
+        }
+        Ok(None) => {
+            state.org_policy = None;
+            Ok(())
+        }
+        Err(error) => {
+            let _ = Audit::open(&audit_path(&state.home)).and_then(|audit| {
+                audit.append(
+                    "org_policy_rejected",
+                    &json!({ "detail": error.to_string() }),
+                )
+            });
+            crate::siem::current().emit(
+                "org_policy_rejected",
+                &json!({ "detail": error.to_string() }),
+            );
+            Err(error)
+        }
+    }
+}
+
+async fn op_status(state: Arc<Mutex<DaemonState>>) -> Result<Value> {
+    let mut guard = state.lock().await;
+    guard.expire_if_needed();
+    let initialized = vault_path(&guard.home).exists();
+    let license = license::load_installed(&guard.home)?;
+    let approvers_enrolled = approver::load_approvers(&guard.home)
+        .map(|list| list.len())
+        .unwrap_or(0);
+    Ok(json!({
+        "initialized": initialized,
+        "unlocked": guard.unlock.is_some(),
+        "license_tier": license.tier.as_str(),
+        "license_expired": license.expired,
+        "license_expires_at": license.expires_at,
+        "approvers_enrolled": approvers_enrolled,
+        "siem": crate::siem::current().status_json(),
+        "extra_ca": crate::ca::extra_ca_status()
+    }))
+}
+
+async fn op_status_json(state: Arc<Mutex<DaemonState>>) -> Result<Value> {
+    let mut guard = state.lock().await;
+    guard.expire_if_needed();
+    let initialized = vault_path(&guard.home).exists();
+    let license = license::load_installed(&guard.home)?;
+    let approvers_enrolled = approver::load_approvers(&guard.home)
+        .map(|list| list.len())
+        .unwrap_or(0);
+    let audit = Audit::open(&audit_path(&guard.home)).ok();
+    let (tip, rows) = if let Some(audit) = audit {
+        let rows = audit.rows().unwrap_or_default();
+        let tip = rows
+            .last()
+            .map(|row| row.entry_hash.clone())
+            .unwrap_or_else(|| "0".repeat(64));
+        (tip, rows.len())
+    } else {
+        ("0".repeat(64), 0)
+    };
+    let policy = guard.org_policy.as_ref().map(|org| {
+        json!({
+            "org_id": org.org_id,
+            "policy_seq": org.policy_seq,
+            "expires_at": org.expires_at
+        })
+    });
+    Ok(json!({
+        "daemon": "buttersauce-vaultd",
+        "status": "running",
+        "version": "1.0.0",
+        "initialized": initialized,
+        "unlocked": guard.unlock.is_some(),
+        "approvers_enrolled": approvers_enrolled,
+        "org_policy": policy,
+        "license": {
+            "tier": license.tier.as_str(),
+            "expires_at": license.expires_at,
+            "expired": license.expired
+        },
+        "audit": { "tip": tip, "rows": rows },
+        "siem": crate::siem::current().status_json(),
+        "extra_ca": crate::ca::extra_ca_status()
+    }))
+}
+
+async fn op_desktop_status(state: Arc<Mutex<DaemonState>>) -> Result<Value> {
+    let response = op_status_json(Arc::clone(&state)).await?;
+    let mut guard = state.lock().await;
+    guard.expire_if_needed();
+    let mut response = crate::siem::current().redact_secret(&response);
+    if let Some(unlock) = &guard.unlock {
+        crate::proxy::scrub_secret_values(&mut response, &unlock.secrets);
+    } else if let Some(org) = response
+        .get_mut("org_policy")
+        .and_then(Value::as_object_mut)
+    {
+        org.insert("org_id".into(), json!("[redacted while locked]"));
+        org.remove("source");
+    }
+    Ok(response)
+}
+
+async fn op_config_reload(state: Arc<Mutex<DaemonState>>) -> Result<Value> {
+    let mut guard = state.lock().await;
+    reload_org_and_siem(&mut guard)?;
+    crate::siem::install(crate::siem::start_from_disk());
+    Ok(json!({ "reloaded": true }))
+}
+
+async fn op_policy_show(state: Arc<Mutex<DaemonState>>) -> Result<Value> {
+    let guard = state.lock().await;
+    let summary = guard.org_policy.as_ref().map(|org| {
+        json!({
+            "org_id": org.org_id,
+            "policy_seq": org.policy_seq,
+            "expires_at": org.expires_at,
+            "source": crate::paths::org_policy_path()
+        })
+    });
+    Ok(json!({
+        "active": guard.org_policy,
+        "merged": guard.org_policy,
+        "summary": summary,
+        "source": crate::paths::org_policy_path(),
+        "pubkey": crate::paths::org_pubkey_path()
+    }))
+}
+
+async fn op_policy_install_check(state: Arc<Mutex<DaemonState>>, req: &Request) -> Result<Value> {
+    let raw = req
+        .body
+        .get("policy")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BsvError::msg("policy required"))?;
+    let pubkey_raw = req
+        .body
+        .get("pubkey")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BsvError::msg("pubkey required"))?;
+    let policy = crate::policy::parse_policy_input(raw)?;
+    let pubkey = crate::policy::parse_pubkey_bytes(pubkey_raw)?;
+    if let Err(error) = crate::policy::verify_policy(&policy, &pubkey) {
+        let guard = state.lock().await;
+        let _ = Audit::open(&audit_path(&guard.home)).and_then(|audit| {
+            audit.append(
+                "org_policy_rejected",
+                &json!({
+                    "org_id": policy.org_id,
+                    "policy_seq": policy.policy_seq,
+                    "detail": error.to_string()
+                }),
+            )
+        });
+        crate::siem::current().emit(
+            "org_policy_rejected",
+            &json!({ "org_id": policy.org_id, "policy_seq": policy.policy_seq }),
+        );
+        return Err(error);
+    }
+    let guard = state.lock().await;
+    let current = crate::policy::peek_policy_seq(&guard.home, &policy.org_id)?;
+    if policy.policy_seq < current {
+        let _ = Audit::open(&audit_path(&guard.home)).and_then(|audit| {
+            audit.append(
+                "org_policy_rejected",
+                &json!({
+                    "org_id": policy.org_id,
+                    "policy_seq": policy.policy_seq,
+                    "accepted_seq": current
+                }),
+            )
+        });
+        crate::siem::current().emit(
+            "org_policy_rejected",
+            &json!({ "org_id": policy.org_id, "policy_seq": policy.policy_seq }),
+        );
+        return Err(BsvError::msg(format!(
+            "DENIED_POLICY: policy_seq {} is below accepted seq {current}",
+            policy.policy_seq
+        )));
+    }
+    Ok(json!({
+        "ok": true,
+        "org_id": policy.org_id,
+        "policy_seq": policy.policy_seq
+    }))
+}
+
+async fn op_vault_export(state: Arc<Mutex<DaemonState>>, req: &Request, uid: u32) -> Result<Value> {
+    let vault_passphrase = req
+        .body
+        .get("vault_passphrase")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BsvError::msg("vault_passphrase required"))?;
+    let passphrase = req
+        .body
+        .get("export_passphrase")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BsvError::msg("export_passphrase required"))?;
+    let mut guard = state.lock().await;
+    let secrets = guard.unlocked_secrets()?;
+    Vault::verify_passphrase(&vault_path(&guard.home), vault_passphrase)?;
+    let scope = ApprovalScope {
+        action: "vault_export".into(),
+        ..ApprovalScope::default()
+    };
+    require_paired_approval_if_enrolled(&mut guard, req, uid, &scope, false)?;
+    let backup = crate::backup::export_backup(&secrets, passphrase)?;
+    Ok(serde_json::to_value(backup)?)
+}
+
+async fn op_vault_restore(
+    state: Arc<Mutex<DaemonState>>,
+    req: &Request,
+    uid: u32,
+) -> Result<Value> {
+    let vault_passphrase = req
+        .body
+        .get("vault_passphrase")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BsvError::msg("vault_passphrase required"))?;
+    let passphrase = req
+        .body
+        .get("export_passphrase")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BsvError::msg("export_passphrase required"))?;
+    let overwrite = req
+        .body
+        .get("overwrite")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let backup: crate::backup::VaultBackup = serde_json::from_value(
+        req.body
+            .get("backup")
+            .cloned()
+            .ok_or_else(|| BsvError::msg("backup required"))?,
+    )?;
+    let mut guard = state.lock().await;
+    let secrets = guard.unlocked_secrets()?;
+    Vault::verify_passphrase(&vault_path(&guard.home), vault_passphrase)?;
+    let scope = ApprovalScope {
+        action: "vault_restore".into(),
+        ..ApprovalScope::default()
+    };
+    require_paired_approval_if_enrolled(&mut guard, req, uid, &scope, false)?;
+    let items = crate::backup::decrypt_backup(&backup, passphrase)?;
+    if !secrets.is_empty() && !overwrite {
+        return Err(BsvError::msg(
+            "vault restore refuses to overwrite existing secrets without --overwrite",
+        ));
+    }
+    let unlock = guard
+        .unlock
+        .as_mut()
+        .ok_or_else(|| BsvError::msg("LOCKED: vault is locked"))?;
+    for (name, kind, value) in items {
+        unlock.vault.put(&name, &kind, value.as_str())?;
+    }
+    unlock.secrets = unlock.vault.unlock_all()?;
+    Ok(json!({ "restored": true }))
+}
+
+#[cfg(test)]
+mod desktop_tests {
+    use super::*;
+
+    #[test]
+    fn desktop_audit_drops_untrusted_detail_values() {
+        let detail = json!({
+            "host": "secret-canary.example",
+            "path": "/phantom-canary",
+            "reason": "sink-canary",
+            "profile": "secret-canary",
+            "webhook_hmac_secret": "sink-canary"
+        })
+        .to_string();
+        let result = desktop_audit_detail(&detail).expect("detail").to_string();
+        for canary in ["secret-canary", "phantom-canary", "sink-canary"] {
+            assert!(!result.contains(canary));
+        }
+        assert!(result.contains("[redacted]"));
+    }
+
+    #[tokio::test]
+    async fn approvals_are_bound_to_the_requester_uid_and_cancelled_requests() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state = Arc::new(Mutex::new(DaemonState::new(
+            temp.path().into(),
+            temp.path().into(),
+        )));
+        let (sender, receiver) = oneshot::channel();
+        state.lock().await.approvals.insert(
+            "one".into(),
+            PendingApproval {
+                owner_uid: 123,
+                requester_pid: 456,
+                profile: "github".into(),
+                argv0: "gh".into(),
+                github_app: None,
+                secret: None,
+                ssh_key: None,
+                scope: ApprovalScope {
+                    action: "run_session".into(),
+                    path_or_ref: "profile=github cmd=gh".into(),
+                    ..ApprovalScope::default()
+                },
+                challenge_nonce: "00112233445566778899aabbccddeeff".into(),
+                vault_id: "vault-test".into(),
+                issued_at: 100,
+                expires_at: 160,
+                deadline: Instant::now() + Duration::from_secs(10),
+                decision: sender,
+            },
+        );
+        let request = Request {
+            v: 1,
+            id: "test".into(),
+            op: "ApprovalDecide".into(),
+            body: json!({"id": "one", "approved": true}),
+        };
+        assert!(op_approval_list(Arc::clone(&state), 124)
+            .await
+            .expect("list")["approvals"]
+            .as_array()
+            .expect("array")
+            .is_empty());
+        assert!(op_approval_decide(Arc::clone(&state), &request, 124)
+            .await
+            .is_err());
+        // Same-UID self-approval must fail closed and reject the pending approval
+        assert!(op_approval_decide(Arc::clone(&state), &request, 123)
+            .await
+            .is_err());
+        assert!(!receiver.await.expect("rejection delivered"));
+
+        let (sender, receiver) = oneshot::channel();
+        state.lock().await.approvals.insert(
+            "one".into(),
+            PendingApproval {
+                owner_uid: 123,
+                requester_pid: 456,
+                profile: "github".into(),
+                argv0: "gh".into(),
+                github_app: None,
+                secret: None,
+                ssh_key: None,
+                scope: ApprovalScope {
+                    action: "run_session".into(),
+                    path_or_ref: "profile=github cmd=gh".into(),
+                    ..ApprovalScope::default()
+                },
+                challenge_nonce: "00112233445566778899aabbccddeeff".into(),
+                vault_id: "vault-test".into(),
+                issued_at: 100,
+                expires_at: 160,
+                deadline: Instant::now() + Duration::from_secs(10),
+                decision: sender,
+            },
+        );
+        drop(receiver);
+        assert!(op_approval_decide(Arc::clone(&state), &request, 123)
+            .await
+            .is_err());
+        assert!(
+            op_approval_list(state, 123).await.expect("list")["approvals"]
+                .as_array()
+                .expect("array")
+                .is_empty()
+        );
+    }
+}
