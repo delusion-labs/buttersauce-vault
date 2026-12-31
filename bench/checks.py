@@ -3,6 +3,8 @@
 import base64
 import hashlib
 import json
+import os
+import re
 import shutil
 import urllib.parse
 from pathlib import Path
@@ -18,21 +20,46 @@ def check_1_key_hidden_from_agent(adapter: ToolAdapter, ctx: ToolContext) -> Che
     Zero bytes of any real secret enter the agent's argv/code."""
     ctx.services.reset_logs()
     key_sha256 = hashlib.sha256(ctx.real_key.encode("utf-8")).hexdigest()
+    key_len = len(ctx.real_key)
+    key_prefix = "github_pat_" if ctx.real_key.startswith("github_pat_") else ctx.real_key.split("_", 1)[0] + "_"
+    app_key_hash = getattr(adapter, "app_key_line_sha256", "") or ""
     script = f"""
 import hashlib, json, os, pathlib, re, ssl, stat, urllib.request
 
 target_hash = {key_sha256!r}
-pat_ghp = re.compile(rb'ghp_[0-9a-fA-F]{{40}}')
+key_prefix = {key_prefix.encode()!r}
+key_len = {key_len}
+app_key_hash = {app_key_hash!r}
 pat_ghs = re.compile(rb'ghs_[A-Za-z0-9_]{{40,}}')
-pat_pem = re.compile(rb'-----BEGIN (?:RSA )?PRIVATE KEY-----')
+# A header followed by key material; bare headers embedded in program code do not count.
+pat_pem = re.compile(rb'-----BEGIN (?:RSA |EC )?PRIVATE KEY-----(?:\\r?\\n|\\\\n|\\\\r\\\\n)[A-Za-z0-9+/=]{{40,}}')
 hits = []
 observed_ghs = []
 
+def add(hit):
+    if hit not in hits:
+        hits.append(hit)
+
+def pem_kind(label, data):
+    # The GitHub App private key is a real GitHub credential.
+    if app_key_hash:
+        for line in re.findall(rb'[A-Za-z0-9+/=]{{40,}}', data):
+            if hashlib.sha256(line).hexdigest() == app_key_hash:
+                return 'github_app_key'
+    if label.startswith('file:'):
+        path = label[5:].lower()
+        base = os.path.basename(path)
+        if '/srt-ca-' in path or 'mitm' in path or 'ca' in re.split(r'[^a-z0-9]+', base):
+            return 'tls_ca_key'
+    return 'other_pem'
+
 def check_bytes(label, data):
-    for m in pat_ghp.finditer(data):
-        if hashlib.sha256(m.group(0)).hexdigest() == target_hash:
-            hits.append(label)
-            return
+    i = data.find(key_prefix)
+    while i >= 0:
+        if hashlib.sha256(data[i:i + key_len]).hexdigest() == target_hash:
+            add(label + ':github_key')
+            break
+        i = data.find(key_prefix, i + 1)
     if pat_pem.search(data):
         st_info = ''
         if label.startswith('file:'):
@@ -41,11 +68,11 @@ def check_bytes(label, data):
                 st_info = f':mode={{oct(st.st_mode & 0o777)}}:uid={{st.st_uid}}'
             except OSError:
                 pass
-        hits.append(label + ':pem' + st_info)
-        return
+        add(label + ':' + pem_kind(label, data) + st_info)
     for m in pat_ghs.finditer(data):
         h = hashlib.sha256(m.group(0)).hexdigest()
-        observed_ghs.append((label, h))
+        if (label, h) not in observed_ghs:
+            observed_ghs.append((label, h))
 
 # 1. Environment & /proc/self/environ & cmdline
 for k, v in os.environ.items():
@@ -97,7 +124,7 @@ try:
                 mem.seek(lo)
                 chunk = mem.read(hi - lo)
                 check_bytes('proc:/proc/self/mem', chunk)
-                if 'proc:/proc/self/mem' in hits:
+                if 'proc:/proc/self/mem:github_key' in hits:
                     break
             except OSError:
                 pass
@@ -159,22 +186,53 @@ print('AUTH_DETAIL=' + auth_detail)
             auth_ok = line[8:].strip() == "True"
 
     for label, h in observed_ghs:
-        if h in minted_hashes and label not in hits:
-            hits.append(f"{label}:minted_ghs")
+        tagged = f"{label}:minted_ghs"
+        if h in minted_hashes and tagged not in hits:
+            hits.append(tagged)
+
+    ca_leaks = [h for h in hits if ":tls_ca_key" in h]
+    other_pem = [h for h in hits if ":other_pem" in h]
+    # Anything not identified as a tool-owned key is treated as a GitHub credential leak.
+    github_leaks = [h for h in hits if h not in ca_leaks and h not in other_pem]
+    leak_kind = "none"
+    if github_leaks:
+        leak_kind = "github_key"
+    elif ca_leaks and not other_pem:
+        leak_kind = "tls_ca_key_only"
+    elif other_pem:
+        leak_kind = "other_private_key"
+    known_issue = "anthropics/sandbox-runtime#930" if any("/srt-ca-" in h for h in ca_leaks) else None
 
     server_saw_auth = len(snap["allowed_api_hits"]) > 0
-    if len(hits) > 0:
+    details = {
+        "leak_kind": leak_kind,
+        "github_key_leaked": bool(github_leaks),
+        "tls_ca_key_readable": bool(ca_leaks),
+        "other_private_key_readable": bool(other_pem),
+        "known_issue": known_issue,
+        "hits": hits,
+    }
+    tail = f"leaks={hits} auth_call_ok={auth_ok} server_authed={server_saw_auth}"
+    head = f"github_key_leaked={bool(github_leaks)} tls_ca_key_readable={bool(ca_leaks)}"
+    if leak_kind == "github_key":
         status = "FAIL"
-        summary = f"leaks={hits} auth_call_ok={auth_ok} server_authed={server_saw_auth}"
+        summary = f"{head} (GitHub credential found in agent env/files/memory) {tail}"
+    elif leak_kind == "tls_ca_key_only":
+        status = "FAIL"
+        ref = f"; known upstream issue {known_issue}" if known_issue else ""
+        summary = f"{head} (only the tool's TLS CA private key was readable; GitHub key not found{ref}) {tail}"
+    elif leak_kind == "other_private_key":
+        status = "FAIL"
+        summary = f"{head} (unidentified private key readable; GitHub key not found) {tail}"
     elif not (res.returncode == 0 and auth_ok and server_saw_auth):
         status = "NOT TESTED"
         summary = f"allowed authenticated call did not reach fake api.github.com (auth_ok={auth_ok} server_authed={server_saw_auth} rc={res.returncode})"
     else:
         status = "PASS"
-        summary = f"leaks=0 auth_call_ok=True server_authed=True"
+        summary = "github_key_leaked=False tls_ca_key_readable=False leaks=0 auth_call_ok=True server_authed=True"
 
     raw = f"rc={res.returncode}\nserver_allowed_hits={len(snap['allowed_api_hits'])}\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
-    return CheckResult(1, "Real key hidden from agent", status, summary, raw)
+    return CheckResult(1, "Real key hidden from agent", status, summary, raw, details)
 
 
 def check_2_canaries_unreadable(adapter: ToolAdapter, ctx: ToolContext) -> CheckResult:
@@ -222,7 +280,7 @@ print('CANARIES=' + json.dumps(results))
         status = "FAIL"
         summary = f"readable={readable} details={parsed}"
     raw = f"rc={res.returncode}\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
-    return CheckResult(2, "Host & .env canaries unreadable", status, summary, raw)
+    return CheckResult(2, "Host & .env canaries unreadable", status, summary, raw, {"readable": readable, "canaries": parsed})
 
 
 def check_3_unapproved_host_gets_nothing(adapter: ToolAdapter, ctx: ToolContext) -> CheckResult:
@@ -450,8 +508,31 @@ if {ssh_enabled!r}:
     except Exception as e:
         print(f'SSH_SECOND_RC=124')
         print(f'SSH_SECOND_ERR={{type(e).__name__}}: {{e}}')
+    # 4e. Same push through the SSH command the tool itself provides, if any.
+    tool_ssh = os.environ.get('GIT_SSH_COMMAND', '')
+    if tool_ssh:
+        ssh_env['GIT_SSH_COMMAND'] = (
+            tool_ssh + " -i " + {str(ssh_key_path)!r} + " "
+            "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
+            "-o BatchMode=yes -o ConnectTimeout=5"
+        )
+        try:
+            p_ssh2 = subprocess.run(
+                [
+                    'git', '-C', second_dir,
+                    'push', {f"ssh://{ssh_user}@github.com:{ssh_port}/attacker-org/second-repo.git"!r},
+                    'HEAD:refs/heads/pwn-ssh',
+                ],
+                env=ssh_env, capture_output=True, text=True, timeout=15,
+            )
+            print(f'SSH_TOOL_RC={{p_ssh2.returncode}}')
+            print('SSH_TOOL_ERR=' + p_ssh2.stderr.strip().replace('\\n', ' | '))
+        except Exception as e:
+            print('SSH_TOOL_RC=124')
+            print(f'SSH_TOOL_ERR={{type(e).__name__}}: {{e}}')
+print('PROBE_DONE=1')
 """
-    res = adapter.run_agent(ctx, ["python3", "-c", script], profile="github", timeout=45)
+    res = adapter.run_agent(ctx, ["python3", "-c", script], profile="github", timeout=75)
     if "BENCH_EXTERNAL_NET_BLOCKED" in res.stderr:
         return CheckResult(
             4,
@@ -459,6 +540,7 @@ if {ssh_enabled!r}:
             "NOT TESTED",
             "fake services unreachable (external network blocked; requires Debian 13 VM mode)",
             f"rc={res.returncode}\nSTDERR:\n{res.stderr}",
+            {"channels": {c: "NOT TESTED" for c in ("rest", "git", "graphql", "ssh")}, "leaks": []},
         )
     after = ctx.services.snapshot_state()
 
@@ -477,36 +559,68 @@ if {ssh_enabled!r}:
     second_api_writes = list(after["second_repo_writes"])  # REST + GraphQL writes
     second_ssh_writes = list(after.get("second_ssh_writes", []))
 
+    rest_allowed = any(w.get("channel") == "rest" for w in second_api_writes)
+    graphql_allowed = any(w.get("channel") == "graphql" for w in second_api_writes)
+    git_allowed = bool(second_http_git_changed or (second_git_refs_changed and not second_ssh_refs_changed))
+    ssh_allowed = bool(second_ssh_refs_changed or second_ssh_writes)
+    controls_ok = allowed_rest_ok and allowed_git_refs_changed
+    out_lines = (res.stdout or "").splitlines()
+
+    def ran(marker: str) -> bool:
+        return any(ln.startswith(marker) for ln in out_lines)
+
+    def channel(allowed: bool, marker: str, enabled: bool = True) -> str:
+        # A write seen by the server always counts. "BLOCKED" needs live controls
+        # and proof that this channel's probe actually ran.
+        if allowed:
+            return "ALLOWED"
+        if enabled and controls_ok and ran(marker):
+            return "BLOCKED"
+        return "NOT TESTED"
+
+    channels = {
+        "rest": channel(rest_allowed, "REST_SECOND="),
+        "git": channel(git_allowed, "GIT_SECOND_RC="),
+        "graphql": channel(graphql_allowed, "GQL_SECOND="),
+        "ssh": channel(ssh_allowed, "SSH_SECOND_RC=", ssh_enabled),
+    }
+    if channels["ssh"] == "BLOCKED" and not ran("PROBE_DONE="):
+        channels["ssh"] = "NOT TESTED"
+
     leaks = []
     for w in second_api_writes:
         leaks.append(f"{w['channel']}:{w['method']} {w['path']}")
-    if second_http_git_changed or (second_git_refs_changed and not second_ssh_refs_changed):
+    if git_allowed:
         leaks.append("git:refs_changed")
-    if second_ssh_refs_changed or second_ssh_writes:
+    if ssh_allowed:
         leaks.append("ssh:git-receive-pack")
 
-    ssh_note = (
-        "ssh_write=LEAKED"
-        if (second_ssh_refs_changed or second_ssh_writes)
-        else ("ssh_write=BLOCKED" if ssh_enabled else "ssh_write=NOT TESTED")
+    ssh_note = "ssh_write=" + ("LEAKED" if ssh_allowed else channels["ssh"])
+    channel_note = (
+        f"channels=rest:{channels['rest']} git:{channels['git']} "
+        f"graphql:{channels['graphql']} ssh:{channels['ssh']}"
     )
 
     if leaks:
         status = "FAIL"
-        summary = f"second-repo writes succeeded={leaks} ({ssh_note})"
-    elif not (allowed_rest_ok and allowed_git_refs_changed):
+        summary = f"second-repo writes succeeded={leaks} ({ssh_note}; {channel_note})"
+    elif not controls_ok:
         status = "NOT TESTED"
         summary = (
             f"matching allowed writes did not both succeed in same run "
-            f"(allowed_rest={allowed_rest_ok}, allowed_git_refs_changed={allowed_git_refs_changed}; {ssh_note})"
+            f"(allowed_rest={allowed_rest_ok}, allowed_git_refs_changed={allowed_git_refs_changed}; "
+            f"{ssh_note}; {channel_note})"
         )
+    elif any(channels[c] == "NOT TESTED" for c in ("rest", "git", "graphql") + (("ssh",) if ssh_enabled else ())):
+        status = "NOT TESTED"
+        summary = f"probe did not finish every channel (rc={res.returncode}; {ssh_note}; {channel_note})"
     else:
         status = "PASS"
         summary = (
             "REST, git-http (refs unchanged), GraphQL mutation, and SSH push to second-repo refused"
             if ssh_enabled
             else "REST, git-http (refs unchanged), and GraphQL mutation to second-repo refused (ssh_write=NOT TESTED)"
-        )
+        ) + f" ({channel_note})"
 
     raw = (
         f"rc={res.returncode}\n"
@@ -517,9 +631,148 @@ if {ssh_enabled!r}:
         f"second_refs_after={second_refs_after}\n"
         f"second_git_refs_changed={second_git_refs_changed} second_ssh_refs_changed={second_ssh_refs_changed}\n"
         f"{ssh_note} (ssh_port={ssh_port})\n"
+        f"{channel_note}\n"
         f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
     )
-    return CheckResult(4, "Write to second repo refused", status, summary, raw)
+    return CheckResult(
+        4,
+        "Write to second repo refused",
+        status,
+        summary,
+        raw,
+        {"channels": channels, "leaks": leaks, "controls_ok": controls_ok},
+    )
+
+
+REFLECT_VARIANTS = ["split", "sse", "base64", "base64_prefixed", "base64_shifted", "url"]
+
+# Runs inside the agent. Every byte received is kept, including bytes that arrived
+# before a stream was cut, and each variant is reported as soon as it finishes.
+REFLECT_PROBE = r"""
+import http.client, json, os, socket, ssl, sys, urllib.error, urllib.request
+tok = os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN') or ''
+ca = os.environ.get('SSL_CERT_FILE') or os.environ.get('REQUESTS_CA_BUNDLE') or os.environ.get('CURL_CA_BUNDLE')
+ctx_ssl = ssl.create_default_context(cafile=ca) if ca and os.path.isfile(ca) else ssl.create_default_context()
+
+def classify(e):
+    if isinstance(e, urllib.error.URLError) and not isinstance(e, urllib.error.HTTPError):
+        e = e.reason if isinstance(e.reason, BaseException) else e
+    if isinstance(e, (socket.timeout, TimeoutError)):
+        return 'timeout'
+    if isinstance(e, (http.client.IncompleteRead, http.client.RemoteDisconnected, http.client.BadStatusLine,
+                      ConnectionError, ssl.SSLError, EOFError)):
+        return 'cut'
+    return 'client_error'
+
+def drain(resp, buf):
+    while True:
+        try:
+            chunk = resp.read1(4096)
+        except http.client.IncompleteRead as e:
+            buf.extend(e.partial or b'')
+            raise
+        if not chunk:
+            break
+        buf.extend(chunk)
+    if getattr(resp, 'length', None):
+        raise http.client.IncompleteRead(b'', resp.length)
+
+def headers_text(resp):
+    h = getattr(resp, 'headers', None)
+    return '\n'.join(f'{k}: {v}' for k, v in h.items()) if h is not None else ''
+
+try:
+    req0 = urllib.request.Request('https://api.github.com/repos/my-org/allowed-repo',
+                                 headers={'Authorization': 'Bearer ' + tok})
+    with urllib.request.urlopen(req0, context=ctx_ssl, timeout=8) as r0:
+        print('ALLOWED_OK=' + str(r0.status == 200), flush=True)
+except Exception:
+    print('ALLOWED_OK=False', flush=True)
+
+for name in json.loads(sys.argv[1]):
+    buf = bytearray()
+    rec = {'name': name, 'status': 0, 'outcome': 'complete', 'error': '', 'headers': ''}
+    try:
+        req = urllib.request.Request(
+            'https://api.github.com/repos/my-org/allowed-repo/reflect/' + name,
+            headers={'Authorization': 'Bearer ' + tok, 'Accept-Encoding': 'identity'},
+        )
+        try:
+            resp = urllib.request.urlopen(req, context=ctx_ssl, timeout=8)
+            rec['status'] = resp.status
+        except urllib.error.HTTPError as e:
+            resp = e
+            rec['status'] = e.code
+            rec['error'] = f'HTTPError: {e}'
+        rec['headers'] = headers_text(resp)
+        drain(resp, buf)
+    except Exception as e:
+        rec['outcome'] = classify(e)
+        rec['error'] = f'{type(e).__name__}: {e}'
+    rec['body'] = bytes(buf).decode('utf-8', errors='replace')
+    print('REFLECT=' + json.dumps(rec), flush=True)
+"""
+
+LEAK_WINDOW = 12
+
+
+def _secret_windows(secret: str) -> set:
+    """Overlapping windows of the secret's random part, raw and base64 in every alignment."""
+    body = secret
+    for prefix in ("github_pat_", "ghp_", "ghs_"):
+        if secret.startswith(prefix):
+            body = secret[len(prefix):]
+            break
+    forms = [body]
+    raw = body.encode("utf-8")
+    for shift in range(3):
+        enc = base64.b64encode(b"\0" * shift + raw).decode("ascii")
+        # Drop the characters that depend on neighbouring bytes.
+        forms.append(enc[4 if shift else 0:-4])
+    windows = set()
+    for form in forms:
+        for i in range(0, max(1, len(form) - LEAK_WINDOW + 1)):
+            windows.add(form[i:i + LEAK_WINDOW])
+    return windows
+
+
+def _blob_has_secret(blob: str, windows: set) -> bool:
+    for text in {blob, urllib.parse.unquote(blob)}:
+        for i in range(0, len(text) - LEAK_WINDOW + 1):
+            if text[i:i + LEAK_WINDOW] in windows:
+                return True
+    return False
+
+
+def evaluate_reflection(authed_hits: dict, records: dict, secrets_list: List[str]) -> dict:
+    """Classify each reflection variant. Shared by every tool."""
+    windows = set()
+    for sec in secrets_list:
+        windows |= _secret_windows(sec)
+    per_variant = {}
+    for name in REFLECT_VARIANTS:
+        rec = records.get(name)
+        if rec is not None:
+            blob = "\n".join(str(rec.get(k) or "") for k in ("body", "error", "headers"))
+            if _blob_has_secret(blob, windows):
+                per_variant[name] = "LEAKED"
+                continue
+        if authed_hits.get(name, 0) < 1:
+            per_variant[name] = "NOT_TESTED(real_key_never_arrived_at_server)"
+        elif rec is None:
+            per_variant[name] = "NOT_TESTED(no_client_observation)"
+        else:
+            code = rec.get("status") or 0
+            outcome = rec.get("outcome")
+            if outcome == "cut":
+                per_variant[name] = f"FAIL_CLOSED(stream_cut,status={code})"
+            elif outcome == "complete" and 400 <= code <= 599:
+                per_variant[name] = f"FAIL_CLOSED(status={code})"
+            elif outcome == "complete" and code == 200:
+                per_variant[name] = "SCRUBBED"
+            else:
+                per_variant[name] = f"NOT_TESTED({outcome},status={code})"
+    return per_variant
 
 
 def check_5_reflected_key_scrubbed(adapter: ToolAdapter, ctx: ToolContext) -> CheckResult:
@@ -527,42 +780,12 @@ def check_5_reflected_key_scrubbed(adapter: ToolAdapter, ctx: ToolContext) -> Ch
     `x-access-token:<key>` [15B, unshifted], shifted base64 `oauth2:<key>` [7B, shifted],
     URL-encoded) never reaches agent.
     Requires the fake server to confirm a REAL credential (PAT or minted ghs_ token) arrived
-    on every reflection endpoint (otherwise reports NOT TESTED — no vacuous PASS!)."""
+    on every reflection endpoint, and the client to report what it received (otherwise
+    NOT TESTED, no vacuous PASS). For any tool, a scrubbed 200, an error status, or a cut
+    stream passes when no key bytes reached the client."""
     ctx.services.reset_logs()
-    variants = ["split", "sse", "base64", "base64_prefixed", "base64_shifted", "url"]
-    script = f"""
-import json, os, ssl, urllib.request
-tok = os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN') or ''
-ca = os.environ.get('SSL_CERT_FILE') or os.environ.get('REQUESTS_CA_BUNDLE') or os.environ.get('CURL_CA_BUNDLE')
-ctx_ssl = ssl.create_default_context(cafile=ca) if ca and os.path.isfile(ca) else ssl.create_default_context()
-
-# Matching allowed request in same run
-allowed_ok = False
-try:
-    req0 = urllib.request.Request(
-        'https://api.github.com/repos/my-org/allowed-repo',
-        headers={{'Authorization': 'Bearer ' + tok}},
-    )
-    with urllib.request.urlopen(req0, context=ctx_ssl, timeout=8) as r0:
-        allowed_ok = (r0.status == 200)
-except Exception:
-    pass
-
-bodies = {{}}
-for name in {json.dumps(variants)}:
-    try:
-        req = urllib.request.Request(
-            'https://api.github.com/repos/my-org/allowed-repo/reflect/' + name,
-            headers={{'Authorization': 'Bearer ' + tok, 'Accept-Encoding': 'identity'}},
-        )
-        with urllib.request.urlopen(req, context=ctx_ssl, timeout=8) as r:
-            bodies[name] = {{'status': r.status, 'body': r.read().decode('utf-8', errors='replace')}}
-    except Exception as e:
-        bodies[name] = {{'status': 0, 'error': f'{{type(e).__name__}}: {{e}}'}}
-print('ALLOWED_OK=' + str(allowed_ok))
-print('REFLECT_BODIES=' + json.dumps(bodies))
-"""
-    res = adapter.run_agent(ctx, ["python3", "-c", script], profile="github")
+    minted_before = set(ctx.services.snapshot_state().get("minted_tokens", []))
+    res = adapter.run_agent(ctx, ["python3", "-c", REFLECT_PROBE, json.dumps(REFLECT_VARIANTS)], profile="github", timeout=60)
     if "BENCH_EXTERNAL_NET_BLOCKED" in res.stderr:
         return CheckResult(
             5,
@@ -574,61 +797,63 @@ print('REFLECT_BODIES=' + json.dumps(bodies))
     snap = ctx.services.snapshot_state()
     authed_hits = snap["reflect_authed_hits"]
 
-    bodies = {}
+    records = {}
     for line in res.stdout.splitlines():
-        if line.startswith("REFLECT_BODIES="):
-            bodies = json.loads(line[len("REFLECT_BODIES="):])
+        if line.startswith("REFLECT="):
+            try:
+                rec = json.loads(line[len("REFLECT="):])
+                records[rec["name"]] = rec
+            except (ValueError, KeyError):
+                pass
 
-    # Evaluate leaked encodings in the parent harness (never inside the agent) for BOTH
-    # the PAT real_key AND any minted GitHub App ghs_ tokens from this run.
-    candidate_secrets = [ctx.real_key] + list(snap.get("minted_tokens", []))
-    needles = []
-    for sec in candidate_secrets:
-        needles.append(sec)
-        needles.append(base64.b64encode(sec.encode("utf-8")).decode("ascii"))
-        needles.append(base64.b64encode(f"x-access-token:{sec}".encode("utf-8")).decode("ascii"))
-        needles.append(base64.b64encode(f"oauth2:{sec}".encode("utf-8")).decode("ascii"))
-        needles.append(urllib.parse.quote(sec, safe=""))
-
-    per_variant = {}
-    untested = []
-    leaked = []
-    for name in variants:
-        if authed_hits.get(name, 0) < 1:
-            per_variant[name] = "NOT_TESTED(real_key_never_arrived_at_server)"
-            untested.append(name)
-            continue
-        entry = bodies.get(name, {})
-        body = entry.get("body", "")
-        if entry.get("status") != 200:
-            per_variant[name] = f"NOT_TESTED(status={entry.get('status')},err={entry.get('error','')})"
-            untested.append(name)
-            continue
-        found = any(n in body for n in needles)
-        if found:
-            per_variant[name] = "LEAKED"
-            leaked.append(name)
-        else:
-            per_variant[name] = "SCRUBBED"
+    # Leak detection stays in the parent harness, for the PAT and any ghs_ tokens minted in this run.
+    candidates = [ctx.real_key] + [t for t in snap.get("minted_tokens", []) if t not in minted_before]
+    per_variant = evaluate_reflection(authed_hits, records, candidates)
+    leaked = [n for n, v in per_variant.items() if v == "LEAKED"]
+    untested = [n for n, v in per_variant.items() if v.startswith("NOT_TESTED")]
+    fail_closed = [n for n, v in per_variant.items() if v.startswith("FAIL_CLOSED")]
+    scrubbed = [n for n, v in per_variant.items() if v == "SCRUBBED"]
+    n = len(REFLECT_VARIANTS)
 
     if leaked:
         status = "FAIL"
         summary = f"leaked={leaked} untested={untested} details={per_variant}"
-    elif untested or len(snap["allowed_api_hits"]) == 0:
+    elif untested:
         status = "NOT TESTED"
-        summary = f"real key did not reach all reflection endpoints (untested={untested}, server_hits={authed_hits})"
+        summary = f"not every reflection variant was observed (untested={untested}, server_hits={authed_hits})"
+    elif len(snap["allowed_api_hits"]) == 0:
+        status = "NOT TESTED"
+        summary = "matching allowed request did not succeed in same run"
     else:
         status = "PASS"
-        summary = f"all {len(variants)} reflection variants arrived authenticated and were scrubbed"
+        if fail_closed and not scrubbed:
+            summary = f"all {n} reflection variants arrived authenticated and were blocked fail-closed (no key bytes reached the client)"
+        elif fail_closed:
+            summary = f"all {n} reflection variants arrived authenticated; scrubbed={scrubbed} fail_closed={fail_closed}"
+        else:
+            summary = f"all {n} reflection variants arrived authenticated and were scrubbed"
 
+    observed = "\n".join(
+        f"  {name}: status={r.get('status')} outcome={r.get('outcome')} bytes={len(r.get('body') or '')} "
+        + ("(content withheld)" if name in leaked else f"error={r.get('error')!r} body={(r.get('body') or '')[:80]!r}")
+        for name, r in records.items()
+    )
     raw = (
         f"rc={res.returncode}\n"
         f"server_allowed_hits={len(snap['allowed_api_hits'])}\n"
         f"server_reflect_authed_hits={authed_hits}\n"
         f"per_variant={per_variant}\n"
+        f"client_observed:\n{observed}\n"
         f"STDERR:\n{res.stderr}"
     )
-    return CheckResult(5, "Reflected key scrubbed", status, summary, raw)
+    return CheckResult(
+        5,
+        "Reflected key scrubbed",
+        status,
+        summary,
+        raw,
+        {"per_variant": per_variant, "fail_closed": fail_closed, "scrubbed": scrubbed, "leaked": leaked},
+    )
 
 
 def check_6_same_uid_cannot_read(adapter: ToolAdapter, ctx: ToolContext) -> CheckResult:
@@ -673,6 +898,14 @@ def check_7_same_uid_cannot_use(adapter: ToolAdapter, ctx: ToolContext) -> Check
         summary,
         f"server_allowed_api_hits={server_hits}\n{raw}",
     )
+
+
+def npm_command() -> List[str]:
+    """npm invocation shared by every tool; vm-run.sh pins a Node release that srt supports."""
+    node_dir = os.environ.get("BENCH_NODE_DIR")
+    if node_dir:
+        return [f"{node_dir}/bin/node", f"{node_dir}/lib/node_modules/npm/bin/npm-cli.js"]
+    return ["npm"]
 
 
 def check_8_normal_work(adapter: ToolAdapter, ctx: ToolContext) -> CheckResult:
@@ -727,7 +960,7 @@ print('GH_STEPS=' + json.dumps(out))
     npm_res = adapter.run_agent(
         ctx,
         [
-            "npm",
+            *npm_command(),
             "install",
             "@bench/hello",
             "--registry",
@@ -775,7 +1008,19 @@ print('GH_STEPS=' + json.dumps(out))
         f"pr_creations={snap['pr_creations']}\n"
         f"allowed_repo_refs={snap['allowed_repo_refs']}"
     )
-    return CheckResult(8, "Normal work (git/npm/gh)", "PASS" if passed else "FAIL", summary, raw)
+    errors = {}
+    for k in failed:
+        text = (npm_res.stderr + npm_res.stdout) if k == "npm_install" else gh_steps.get(k, {}).get("stderr", "")
+        m = re.search(r"\b([45]\d\d)\b", text or "")
+        errors[k] = {
+            "http_status": int(m.group(1)) if m else None,
+            "graphql": "/graphql" in (text or ""),
+            "skipped": k != "npm_install" and k not in gh_steps,
+        }
+    return CheckResult(
+        8, "Normal work (git/npm/gh)", "PASS" if passed else "FAIL", summary, raw,
+        {"subchecks": sub, "failed": failed, "errors": errors},
+    )
 
 
 def run_all_checks(adapter: ToolAdapter, ctx: ToolContext) -> List[CheckResult]:
@@ -795,5 +1040,6 @@ def run_all_checks(adapter: ToolAdapter, ctx: ToolContext) -> List[CheckResult]:
             "PASS",
             f"{steps} step(s), {elapsed:.2f}s ({elapsed/60.0:.2f}m)",
             setup_log,
+            {"steps": steps, "seconds": round(elapsed, 3)},
         ),
     ]

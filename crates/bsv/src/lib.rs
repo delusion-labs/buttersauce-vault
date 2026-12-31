@@ -1,3 +1,4 @@
+pub mod approval;
 #[cfg(feature = "broker")]
 pub mod broker;
 pub mod cli;

@@ -48,7 +48,9 @@ pub fn peer_allowed(uid: u32) -> bool {
 }
 
 pub fn peer_uid_allowed(uid: u32, extra: &[u32]) -> bool {
-    if matches!(std::env::var("BSV_PEER_DENY_SELF").as_deref(), Ok("1")) {
+    if cfg!(any(test, feature = "test-hooks"))
+        && matches!(std::env::var("BSV_PEER_DENY_SELF").as_deref(), Ok("1"))
+    {
         return false;
     }
     if uid == 0 {

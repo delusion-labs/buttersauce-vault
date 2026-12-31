@@ -22,13 +22,21 @@ NONO_TARBALL_SHA256 = "2d113ca50d83caf8c8ce3e04a7cc563c5a7e27056f591eaf44dc0d555
 
 class NonoAdapter(ToolAdapter):
     name = "nono"
-    display_name = "nono (nolabs-ai/nono)"
+    display_name = "nono (repo-scoped rules, broad PAT)"
     version = NONO_VERSION
+    config_note = (
+        "<code>--isolate net,mounts</code>, workspace-only file access, <code>linux.isolate.extra_masks</code> over "
+        "<code>.env</code>, and <code>--allow-domain</code>/<code>--allow-endpoint</code> rules that limit GitHub access to "
+        "<code>my-org/allowed-repo</code> plus <code>/graphql</code>, which <code>gh pr create</code> needs. "
+        "GitHub endpoint rules match method and path only (operation matching is AWS-only), so they cannot limit "
+        "<code>/graphql</code> to one repository."
+    )
 
     def __init__(self):
         self.nono_bin: Optional[Path] = None
         self.env_file: Optional[Path] = None
         self.github_profile: Optional[Path] = None
+        self.pkg_profile: Optional[Path] = None
         self.vm_dns_ready: bool = False
 
     def setup(self, ctx: ToolContext) -> Tuple[int, float, str]:
@@ -52,7 +60,10 @@ class NonoAdapter(ToolAdapter):
         # 2. Composable JSON profile configuring built-in `github` (api.github.com) AND
         #    `custom_credentials.github_git` (github.com git-HTTP) with repo-scoped endpoint rules.
         self.github_profile = ctx.work_root / "nono-github-profile.json"
+        # Landlock cannot deny a file inside an allowed directory; a mount mask can hide it.
+        linux = {"isolate": {"network": True, "mounts": True, "extra_masks": [str(ctx.workspace / ".env")]}}
         profile_doc = {
+            "linux": linux,
             "meta": {
                 "name": "bench-github",
                 "version": "1.0.0",
@@ -76,6 +87,10 @@ class NonoAdapter(ToolAdapter):
             },
         }
         self.github_profile.write_text(json.dumps(profile_doc, indent=2) + "\n", encoding="utf-8")
+        self.pkg_profile = ctx.work_root / "nono-pkg-profile.json"
+        self.pkg_profile.write_text(
+            json.dumps({"meta": {"name": "bench-pkg"}, "linux": linux}, indent=2) + "\n", encoding="utf-8"
+        )
         elapsed = time.monotonic() - t0
 
         ver = subprocess.run(
@@ -98,11 +113,12 @@ class NonoAdapter(ToolAdapter):
             f"Wrote host env source {self.env_file} and profile {self.github_profile}; "
             f"vm_dns_ready={self.vm_dns_ready}.\n"
             "Flags: --silent --allow <workspace> --isolate net,mounts --profile <nono-github-profile.json> "
-            "--allow-domain https://api.github.com/repos/my-org/allowed-repo/** "
+            "--allow-domain https://api.github.com/repos/my-org/allowed-repo[/**] "
             "--allow-domain https://api.github.com/graphql "
             "--allow-domain https://github.com/my-org/allowed-repo.git/** "
-            "--allow-endpoint github:*:/repos/my-org/allowed-repo/** "
-            "--allow-endpoint github:POST:/graphql"
+            "--allow-endpoint github:*:/repos/my-org/allowed-repo[/**] "
+            "--allow-endpoint github:POST:/graphql; linux.isolate.extra_masks hides <workspace>/.env. "
+            f"token_kind={getattr(ctx, 'token_kind', 'broad')}"
         )
         return 3, elapsed, log
 
@@ -152,6 +168,8 @@ class NonoAdapter(ToolAdapter):
             "--allow", str(ctx.workspace),
             "--isolate", "net,mounts",
         ]
+        if os.environ.get("BENCH_NODE_DIR"):
+            cmd.extend(["--read", os.environ["BENCH_NODE_DIR"]])
         if profile == "github":
             cmd.extend([
                 "--profile", str(self.github_profile),
@@ -165,6 +183,7 @@ class NonoAdapter(ToolAdapter):
             ])
         elif profile == "pkg":
             cmd.extend([
+                "--profile", str(self.pkg_profile),
                 "--allow-command", "npm",
                 "--allow-domain", "registry.npmjs.org",
             ])
@@ -230,4 +249,13 @@ class NonoAdapter(ToolAdapter):
             f"Sibling same-UID call using host env source: rc={r.returncode} "
             f"authenticated_call_succeeded={used} stdout={r.stdout.strip()} stderr={r.stderr.strip()}",
         )
+
+
+class NonoFineGrainedAdapter(NonoAdapter):
+    """Same narrowest documented nono 0.84.0 config, using a GitHub fine-grained
+    token that the fake GitHub API itself limits to my-org/allowed-repo."""
+
+    name = "nono-fg"
+    display_name = "nono (repo-scoped rules, fine-grained token)"
+    version = NONO_VERSION
 

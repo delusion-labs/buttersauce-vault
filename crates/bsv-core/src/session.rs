@@ -4,12 +4,14 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use tokio::net::UnixListener;
-use tokio::sync::{mpsc, Mutex, Notify};
+use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio::task::JoinHandle;
 
 use crate::audit::Audit;
+use crate::binding;
 use crate::ca::{self, SessionCa};
 use crate::error::{BsvError, Result};
+use crate::guard::{Owner, SessionGuard};
 use crate::paths::audit_path;
 use crate::profiles::{Policy, Profile};
 use crate::proxy::{serve_unix, GithubAppRefresh, OriginMap, ProxyState, TokenMap};
@@ -29,33 +31,43 @@ pub struct StartedSession {
     pub phantom_env: HashMap<String, String>,
     pub ssh_enabled: bool,
     pub tripwire_hit: Arc<AtomicBool>,
-    pub events: mpsc::UnboundedReceiver<serde_json::Value>,
-    live: Arc<AtomicBool>,
-    shutdown: Arc<Notify>,
-    proxy_task: JoinHandle<()>,
-    agent_task: Option<JoinHandle<()>>,
-    tunnel_task: Option<JoinHandle<()>>,
-    agent_sock: Option<PathBuf>,
-    tunnel_sock: Option<PathBuf>,
+    pub events: mpsc::Receiver<serde_json::Value>,
+    pub guard: SessionGuard,
+    tokens: Arc<RwLock<TokenMap>>,
+    tasks: Vec<JoinHandle<()>>,
 }
 
 impl StartedSession {
-    pub fn stop(self) {
-        self.live.store(false, std::sync::atomic::Ordering::SeqCst);
-        self.shutdown.notify_waiters();
-        self.proxy_task.abort();
-        if let Some(task) = self.agent_task {
+    /// Stop accepting and serving traffic now. `stop` finishes the teardown.
+    pub fn cancel(&self) {
+        self.guard.cancel();
+        for name in ["proxy.sock", "ssh-agent.sock", "ssh-tunnel.sock"] {
+            let _ = std::fs::remove_file(self.session_dir.join(name));
+        }
+    }
+
+    /// Close every connection, wipe credentials and remove session files.
+    pub async fn stop(mut self) {
+        self.cancel();
+        for mut task in std::mem::take(&mut self.tasks) {
+            if tokio::time::timeout(std::time::Duration::from_secs(3), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+        self.tokens.write().await.clear();
+        let _ = std::fs::remove_dir_all(&self.session_dir);
+    }
+}
+
+impl Drop for StartedSession {
+    fn drop(&mut self) {
+        self.guard.cancel();
+        for task in &self.tasks {
             task.abort();
-        }
-        if let Some(task) = self.tunnel_task {
-            task.abort();
-        }
-        let _ = std::fs::remove_file(&self.proxy_sock);
-        if let Some(path) = self.agent_sock {
-            let _ = std::fs::remove_file(path);
-        }
-        if let Some(path) = self.tunnel_sock {
-            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -64,12 +76,12 @@ pub struct SessionStart<'a> {
     pub home: &'a Path,
     pub runtime: &'a Path,
     pub vault_id: String,
-    pub profile: Profile,
+    pub profiles: &'a [Profile],
     pub allow: &'a [String],
     pub argv0: &'a str,
     pub secrets: Vec<UnlockedSecret>,
     pub origins: OriginMap,
-    pub owner_uid: u32,
+    pub owner: Owner,
     pub allow_ssh_host: &'a [String],
     pub ssh_key: Option<&'a str>,
     pub org_policy: Option<crate::policy::OrgPolicy>,
@@ -77,27 +89,162 @@ pub struct SessionStart<'a> {
     pub github_app_refresh: Option<GithubAppRefresh>,
 }
 
+/// Removes a half-built session directory if startup fails.
+struct DirGuard(Option<PathBuf>);
+
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// The credential kind a stored secret is usable as. v1.0.0 accepted a
+/// secret named `gh` for GitHub whatever its kind.
+pub fn effective_kind(secret: &UnlockedSecret) -> &str {
+    if secret.kind == "generic" && secret.name == "gh" {
+        "github"
+    } else {
+        &secret.kind
+    }
+}
+
+/// Pick the credentials a session may hold: at most one per kind, and only
+/// for the requested profiles.
+pub fn select_secrets(
+    profiles: &[Profile],
+    secrets: &[UnlockedSecret],
+) -> Result<Vec<UnlockedSecret>> {
+    let mut chosen: Vec<UnlockedSecret> = Vec::new();
+    for profile in profiles {
+        let before = chosen.len();
+        let mut candidates: Vec<&UnlockedSecret> = secrets
+            .iter()
+            .filter(|s| binding::profile_for_kind(effective_kind(s)) == Some(*profile))
+            .filter(|s| s.value.len() >= crate::phantom::MIN_SECRET_LEN)
+            .collect();
+        candidates.sort_by_key(|s| s.name != "gh");
+        for secret in candidates {
+            let kind = effective_kind(secret);
+            if chosen.iter().any(|c| c.kind == kind) {
+                continue;
+            }
+            let mut secret = secret.clone();
+            secret.kind = kind.to_string();
+            chosen.push(secret);
+        }
+        if chosen.len() == before {
+            match profile {
+                Profile::Github => {
+                    return Err(BsvError::msg(
+                        "NO_SECRET: github profile requires an imported GitHub token or GitHub App",
+                    ))
+                }
+                Profile::Llm => {
+                    return Err(BsvError::msg(
+                        "NO_SECRET: llm profile requires an imported LLM key",
+                    ))
+                }
+                Profile::Drill => return Err(BsvError::msg("NO_SECRET: drill secret missing")),
+                Profile::Pkg | Profile::Ssh => {}
+            }
+        }
+    }
+    Ok(chosen)
+}
+
+/// Hosts a `--profile ssh` session uses when none are given: the hosts
+/// recorded on the selected keys.
+pub fn default_ssh_hosts(secrets: &[UnlockedSecret], ssh_key: Option<&str>) -> Result<Vec<String>> {
+    let keys = load_session_keys(secrets, ssh_key)?;
+    let mut out: Vec<String> = Vec::new();
+    for key in &keys {
+        for host in &key.allowed_hosts {
+            let hp = parse_host_port(host)?;
+            if !out.contains(host)
+                && keys
+                    .iter()
+                    .all(|k| crate::ssh::key_allows_host(k, &hp.host, hp.port))
+            {
+                out.push(host.clone());
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub async fn start_proxy_session(cfg: SessionStart<'_>) -> Result<StartedSession> {
     let SessionStart {
         home,
         runtime,
         vault_id,
-        profile,
+        profiles,
         allow,
         argv0,
         secrets,
         origins,
-        owner_uid,
+        owner,
         allow_ssh_host,
         ssh_key,
         org_policy,
         github_repo_scope,
-        github_app_refresh,
+        mut github_app_refresh,
     } = cfg;
     ca::install_crypto_provider();
+
+    let mut http_secrets = select_secrets(profiles, &secrets)?;
+    for secret in &mut http_secrets {
+        secret.phantom = crate::phantom::phantom_for(&secret.value);
+        if secret.kind == "github" {
+            if let Some(refresh) = github_app_refresh.as_mut() {
+                refresh.phantom.clone_from(&secret.phantom);
+            }
+        }
+    }
+    let phantom_env = inject_env(&http_secrets);
+    let mut policy = Policy::for_profiles(profiles, allow)?;
+    if let Some((owner, repo)) = github_repo_scope {
+        policy = policy.with_github_repo_scope(owner, repo);
+    }
+    if let Some(org) = &org_policy {
+        policy = crate::policy::narrow_http_policy(policy, org);
+    }
+
+    let ssh_wanted = profiles.contains(&Profile::Ssh) || !allow_ssh_host.is_empty();
+    let mut ssh = None;
+    if ssh_wanted {
+        if allow_ssh_host.is_empty() {
+            return Err(BsvError::msg(
+                "DENIED_POLICY: no allowed SSH host configured; pass --allow-ssh-host",
+            ));
+        }
+        let keys = load_session_keys(&secrets, ssh_key)?;
+        if keys.is_empty() {
+            return Err(BsvError::msg(
+                "NO_SECRET: ssh profile requires an imported Ed25519 key; run `bsv import ssh <path>`",
+            ));
+        }
+        let allow_hosts = parse_allow_hosts(allow_ssh_host)?;
+        // Enforce per-key allowed_hosts restrictions (fail closed if any selected
+        // SSH key forbids any requested host:port).
+        for key in &keys {
+            for hp in &allow_hosts {
+                if !crate::ssh::key_allows_host(key, &hp.host, hp.port) {
+                    return Err(BsvError::msg(
+                        "DENIED_POLICY: the selected SSH key is not permitted for a requested host",
+                    ));
+                }
+            }
+        }
+        ssh = Some((keys, allow_hosts));
+    }
+    drop(secrets);
+
     let session_id = uuid::Uuid::new_v4().to_string();
     let session_dir = runtime.join("sessions").join(&session_id);
     std::fs::create_dir_all(&session_dir)?;
+    let mut cleanup = DirGuard(Some(session_dir.clone()));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -121,79 +268,13 @@ pub async fn start_proxy_session(cfg: SessionStart<'_>) -> Result<StartedSession
     let listener = UnixListener::bind(&proxy_sock)?;
     set_session_sock_mode(&proxy_sock)?;
 
-    let http_secrets: Vec<UnlockedSecret> = secrets
-        .iter()
-        .filter(|secret| secret.kind != "ssh" && secret.kind != "github_app")
-        .cloned()
-        .collect();
-    let phantom_env = inject_env(profile, &http_secrets)?;
-    let mut policy = Policy::for_profile_narrowed(profile, allow)?;
-    if let Some((owner, repo)) = github_repo_scope {
-        policy = policy.with_github_repo_scope(owner, repo);
-    }
-    if let Some(org) = &org_policy {
-        policy = crate::policy::narrow_http_policy(policy, org);
-    }
-    let audit = Audit::open(&audit_path(home))?;
-    let audit = Arc::new(Mutex::new(audit));
-    let tripwire = Arc::new(Notify::new());
+    let audit = Arc::new(Mutex::new(Audit::open(&audit_path(home))?));
     let tripwire_hit = Arc::new(AtomicBool::new(false));
-    let shutdown = Arc::new(Notify::new());
-    let live = Arc::new(AtomicBool::new(true));
-    let (tx, rx) = mpsc::unbounded_channel();
-    let state = Arc::new(ProxyState {
-        ca: Arc::new(ca),
-        policy,
-        tokens: Arc::new(tokio::sync::RwLock::new(TokenMap {
-            secrets: http_secrets,
-        })),
-        github_app_refresh: github_app_refresh.map(|r| Arc::new(Mutex::new(r))),
-        origins,
-        audit: Arc::clone(&audit),
-        vault_id,
-        tripwire,
-        tripwire_hit: Arc::clone(&tripwire_hit),
-        shutdown: Arc::clone(&shutdown),
-        proxy_sock: proxy_sock.clone(),
-        binary: argv0.to_string(),
-        events: Some(tx),
-        owner_uid,
-        org_policy: org_policy.clone(),
-    });
-    let proxy_task = tokio::spawn(async move {
-        let _ = serve_unix(listener, state).await;
-    });
+    let guard = SessionGuard::new(owner);
+    let (tx, rx) = mpsc::channel(256);
+    let mut tasks = Vec::new();
 
-    let ssh_wanted = profile == Profile::Ssh || !allow_ssh_host.is_empty();
-    let mut agent_task = None;
-    let mut tunnel_task = None;
-    let mut agent_sock = None;
-    let mut tunnel_sock = None;
-    if ssh_wanted {
-        if allow_ssh_host.is_empty() {
-            return Err(BsvError::msg(
-                "DENIED_POLICY: no allowed SSH host configured; pass --allow-ssh-host",
-            ));
-        }
-        let keys = load_session_keys(&secrets, ssh_key)?;
-        if keys.is_empty() {
-            return Err(BsvError::msg(
-                "ssh profile requires an imported Ed25519 key; run `bsv import ssh <path>`",
-            ));
-        }
-        let allow_hosts = parse_allow_hosts(allow_ssh_host)?;
-        // Enforce per-key allowed_hosts restrictions (fail closed if any selected
-        // SSH key forbids any requested host:port).
-        for key in &keys {
-            for hp in &allow_hosts {
-                if !crate::ssh::key_allows_host(key, &hp.host, hp.port) {
-                    return Err(BsvError::msg(format!(
-                        "DENIED_POLICY: SSH key `{}` is not permitted for `{}:{}`",
-                        key.label, hp.host, hp.port
-                    )));
-                }
-            }
-        }
+    if let Some((keys, allow_hosts)) = ssh {
         write_ssh_session_files(&session_dir, &keys, &allow_hosts)?;
         let agent_path = session_dir.join("ssh-agent.sock");
         let tunnel_path = session_dir.join("ssh-tunnel.sock");
@@ -203,29 +284,44 @@ pub async fn start_proxy_session(cfg: SessionStart<'_>) -> Result<StartedSession
         set_session_sock_mode(&tunnel_path)?;
         let agent_state = Arc::new(AgentState {
             keys,
-            owner_uid,
-            sock: agent_path.clone(),
+            guard: guard.clone(),
+            sock: agent_path,
             audit: Arc::clone(&audit),
-            shutdown: Arc::clone(&shutdown),
-            live: Arc::clone(&live),
         });
         let tunnel_state = Arc::new(TunnelState {
             allow: allow_hosts,
-            owner_uid,
-            sock: tunnel_path.clone(),
-            audit,
-            shutdown: Arc::clone(&shutdown),
-            live: Arc::clone(&live),
+            guard: guard.clone(),
+            sock: tunnel_path,
+            audit: Arc::clone(&audit),
         });
-        agent_task = Some(tokio::spawn(async move {
+        tasks.push(tokio::spawn(async move {
             let _ = serve_agent(agent_listener, agent_state).await;
         }));
-        tunnel_task = Some(tokio::spawn(async move {
+        tasks.push(tokio::spawn(async move {
             let _ = serve_tunnel(tunnel_listener, tunnel_state).await;
         }));
-        agent_sock = Some(agent_path);
-        tunnel_sock = Some(tunnel_path);
     }
+
+    let tokens = Arc::new(RwLock::new(TokenMap::new(http_secrets)));
+    let state = Arc::new(ProxyState {
+        ca: Arc::new(ca),
+        policy,
+        tokens: Arc::clone(&tokens),
+        github_app_refresh: github_app_refresh.map(|r| Arc::new(Mutex::new(r))),
+        origins,
+        audit,
+        vault_id,
+        tripwire_hit: Arc::clone(&tripwire_hit),
+        guard: guard.clone(),
+        proxy_sock: proxy_sock.clone(),
+        binary: argv0.to_string(),
+        events: Some(tx),
+        org_policy,
+    });
+    tasks.push(tokio::spawn(async move {
+        let _ = serve_unix(listener, state).await;
+    }));
+    cleanup.0 = None;
 
     Ok(StartedSession {
         session_id,
@@ -236,13 +332,9 @@ pub async fn start_proxy_session(cfg: SessionStart<'_>) -> Result<StartedSession
         ssh_enabled: ssh_wanted,
         tripwire_hit,
         events: rx,
-        live,
-        shutdown,
-        proxy_task,
-        agent_task,
-        tunnel_task,
-        agent_sock,
-        tunnel_sock,
+        guard,
+        tokens,
+        tasks,
     })
 }
 
@@ -302,9 +394,11 @@ fn write_ssh_session_files(
     for key in keys {
         pubs.push_str(&key.public_openssh);
         pubs.push('\n');
-        let pub_path = session_dir.join(format!("{}.pub", key.label));
-        std::fs::write(&pub_path, format!("{}\n", key.public_openssh))?;
-        created_files.push(pub_path);
+        if crate::import::validate_name(&key.label).is_ok() {
+            let pub_path = session_dir.join(format!("{}.pub", key.label));
+            std::fs::write(&pub_path, format!("{}\n", key.public_openssh))?;
+            created_files.push(pub_path);
+        }
     }
     let id_pub = session_dir.join("id.pub");
     std::fs::write(&id_pub, pubs)?;
@@ -331,6 +425,10 @@ fn write_ssh_session_files(
     std::fs::write(&ssh_config, config)?;
     created_files.push(ssh_config);
     let mut known = String::new();
+    for line in crate::ssh::known_hosts_for(keys, allow) {
+        known.push_str(&line);
+        known.push('\n');
+    }
     if allow.iter().any(|rule| rule.host == "github.com") {
         known.push_str(GITHUB_ED25519_HOST_KEY);
         known.push('\n');
@@ -353,51 +451,14 @@ fn write_ssh_session_files(
     Ok(())
 }
 
-pub fn inject_env(profile: Profile, secrets: &[UnlockedSecret]) -> Result<HashMap<String, String>> {
+fn inject_env(secrets: &[UnlockedSecret]) -> HashMap<String, String> {
     let mut env = HashMap::new();
-    match profile {
-        Profile::Github => {
-            let secret = secrets
-                .iter()
-                .find(|secret| secret.kind == "github" || secret.name == "gh")
-                .ok_or_else(|| BsvError::msg("github profile requires an imported gh secret"))?;
-            env.insert("GH_TOKEN".into(), secret.phantom.clone());
-            env.insert("GITHUB_TOKEN".into(), secret.phantom.clone());
-        }
-        Profile::Llm => {
-            for secret in secrets {
-                match secret.kind.as_str() {
-                    "openai" => {
-                        env.insert("OPENAI_API_KEY".into(), secret.phantom.clone());
-                    }
-                    "anthropic" => {
-                        env.insert("ANTHROPIC_API_KEY".into(), secret.phantom.clone());
-                    }
-                    "gemini" => {
-                        env.insert("GEMINI_API_KEY".into(), secret.phantom.clone());
-                    }
-                    "openrouter" => {
-                        env.insert("OPENROUTER_API_KEY".into(), secret.phantom.clone());
-                    }
-                    _ => {}
-                }
-            }
-            if env.is_empty() {
-                return Err(BsvError::msg("llm profile requires an imported LLM key"));
-            }
-        }
-        Profile::Pkg | Profile::Ssh => {}
-        Profile::Drill => {
-            let secret = secrets
-                .iter()
-                .find(|secret| secret.name == "drill" || secret.kind == "github")
-                .ok_or_else(|| BsvError::msg("drill secret missing"))?;
-            env.insert("GH_TOKEN".into(), secret.phantom.clone());
-            env.insert("GITHUB_TOKEN".into(), secret.phantom.clone());
-            env.insert("BSV_DRILL_TOKEN".into(), secret.phantom.clone());
+    for secret in secrets {
+        for name in binding::env_names(&secret.kind) {
+            env.insert((*name).to_string(), secret.phantom.clone());
         }
     }
-    Ok(env)
+    env
 }
 
 pub fn default_cwd() -> Result<PathBuf> {
@@ -434,12 +495,15 @@ mod tests {
             home: &home,
             runtime: &runtime,
             vault_id: "test-vault".into(),
-            profile: Profile::Ssh,
+            profiles: &[Profile::Ssh],
             allow: &[],
             argv0: "ssh",
             secrets,
             origins: OriginMap::new(),
-            owner_uid: self_uid.saturating_add(1),
+            owner: Owner {
+                uid: self_uid.saturating_add(1),
+                ..Owner::current()
+            },
             allow_ssh_host: &allow_ssh_host,
             ssh_key: None,
             org_policy: None,
@@ -470,6 +534,6 @@ mod tests {
                 (_, Ok(Ok(n))) => panic!("{name} answered a second UID with {n} bytes"),
             }
         }
-        started.stop();
+        started.stop().await;
     }
 }

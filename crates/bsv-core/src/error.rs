@@ -4,6 +4,8 @@ use thiserror::Error;
 pub enum BsvError {
     #[error("{0}")]
     Msg(String),
+    #[error("APPROVAL_REQUIRED: this action needs a signed approval")]
+    ApprovalRequired(Box<serde_json::Value>),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]

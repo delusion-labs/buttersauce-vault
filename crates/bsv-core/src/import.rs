@@ -41,18 +41,60 @@ pub fn plan_gh() -> Result<Vec<ImportPlan>> {
     }])
 }
 
+const RECOGNIZED: &[(&str, &str)] = &[
+    ("OPENAI_API_KEY", "openai"),
+    ("ANTHROPIC_API_KEY", "anthropic"),
+    ("GEMINI_API_KEY", "gemini"),
+    ("OPENROUTER_API_KEY", "openrouter"),
+    ("GH_TOKEN", "github"),
+    ("GITHUB_TOKEN", "github"),
+];
+
+pub fn validate_name(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    if ok {
+        Ok(())
+    } else {
+        Err(BsvError::msg(
+            "INVALID: secret names must be 1-64 characters of letters, digits, '.', '_' or '-'",
+        ))
+    }
+}
+
+/// Check an API credential before it is stored. Messages never echo input.
+pub fn validate_credential(name: &str, kind: &str, value: &str) -> Result<()> {
+    validate_name(name)?;
+    if !crate::binding::CREDENTIAL_KINDS.contains(&kind) {
+        return Err(BsvError::msg(
+            "INVALID: unsupported credential kind (use github, openai, anthropic, gemini or openrouter)",
+        ));
+    }
+    if value.len() < crate::phantom::MIN_SECRET_LEN {
+        return Err(BsvError::msg(
+            "INVALID: credential is too short (minimum 12 characters)",
+        ));
+    }
+    if value.len() > crate::proto::MAX_SECRET {
+        return Err(BsvError::msg("INVALID: credential is too large"));
+    }
+    if !value.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(BsvError::msg(
+            "INVALID: credential must be printable ASCII without spaces",
+        ));
+    }
+    Ok(())
+}
+
 pub fn plan_env(cwd: &Path) -> Result<Vec<ImportPlan>> {
     let mut plans = Vec::new();
-    for (name, kind) in [
-        ("OPENAI_API_KEY", "openai"),
-        ("ANTHROPIC_API_KEY", "anthropic"),
-        ("GEMINI_API_KEY", "gemini"),
-        ("OPENROUTER_API_KEY", "openrouter"),
-        ("GH_TOKEN", "github"),
-        ("GITHUB_TOKEN", "github"),
-    ] {
+    for (name, kind) in RECOGNIZED.iter().copied() {
         if let Ok(value) = std::env::var(name) {
-            if !value.is_empty() {
+            if validate_credential(name, kind, &value).is_ok() {
                 plans.push(ImportPlan {
                     name: name.to_string(),
                     kind: kind.into(),
@@ -74,6 +116,7 @@ pub fn plan_env(cwd: &Path) -> Result<Vec<ImportPlan>> {
                 continue;
             };
             let key = key.trim();
+            let key = key.strip_prefix("export ").unwrap_or(key).trim();
             let value = value
                 .trim()
                 .trim_matches('"')
@@ -85,7 +128,18 @@ pub fn plan_env(cwd: &Path) -> Result<Vec<ImportPlan>> {
             if plans.iter().any(|plan| plan.name == key) {
                 continue;
             }
-            let kind = kind_for_name(key);
+            // Only recognized provider credentials are usable in a session.
+            let Some(kind) = RECOGNIZED
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, kind)| kind.to_string())
+            else {
+                continue;
+            };
+            if validate_credential(key, &kind, &value).is_err() {
+                eprintln!("skipping {key}: value is too short or malformed to be a credential");
+                continue;
+            }
             plans.push(ImportPlan {
                 name: key.to_string(),
                 kind,
@@ -95,21 +149,58 @@ pub fn plan_env(cwd: &Path) -> Result<Vec<ImportPlan>> {
         }
     }
     if plans.is_empty() {
-        return Err(BsvError::msg("no importable environment secrets found"));
+        return Err(BsvError::msg("no importable credentials found (looked for OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, GH_TOKEN, GITHUB_TOKEN); use `bsv import key --name NAME --kind KIND` for others"));
     }
     Ok(plans)
 }
 
 pub fn plan_named_key(name: &str, value: String) -> Result<ImportPlan> {
+    plan_named_key_as(name, None, value)
+}
+
+pub fn plan_named_key_as(name: &str, kind: Option<&str>, value: String) -> Result<ImportPlan> {
+    let value = zeroize::Zeroizing::new(value);
     if name.is_empty() || value.is_empty() {
         return Err(BsvError::msg("key name and value are required"));
     }
+    let kind = match kind {
+        Some(kind) => kind.to_string(),
+        None => match kind_for_name(name).as_str() {
+            "generic" => kind_for_value(&value).to_string(),
+            known => known.to_string(),
+        },
+    };
+    if kind == "generic" {
+        return Err(BsvError::msg(
+            "cannot tell which provider this key belongs to; pass --kind github|openai|anthropic|gemini|openrouter",
+        ));
+    }
+    validate_credential(name, &kind, &value)?;
     Ok(ImportPlan {
         name: name.to_string(),
-        kind: kind_for_name(name),
+        kind,
         source: "prompt".into(),
-        value: zeroize::Zeroizing::new(value),
+        value,
     })
+}
+
+fn kind_for_value(value: &str) -> &'static str {
+    for (prefix, kind) in [
+        ("ghp_", "github"),
+        ("gho_", "github"),
+        ("ghu_", "github"),
+        ("ghs_", "github"),
+        ("github_pat_", "github"),
+        ("sk-ant-", "anthropic"),
+        ("sk-or-", "openrouter"),
+        ("sk-", "openai"),
+        ("AIza", "gemini"),
+    ] {
+        if value.starts_with(prefix) {
+            return kind;
+        }
+    }
+    "generic"
 }
 
 fn kind_for_name(name: &str) -> String {
@@ -182,4 +273,41 @@ pub fn shred_sources(plans: &[ImportPlan]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dotenv_import_takes_only_credentials() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(
+            tmp.path().join(".env"),
+            "DEBUG=1\nexport OPENROUTER_API_KEY=\"sk-or-v1-abcdefghijklmnop\"\nGEMINI_API_KEY=short\n",
+        )
+        .unwrap();
+        let plans = plan_env(tmp.path()).unwrap();
+        assert!(plans
+            .iter()
+            .any(|p| p.name == "OPENROUTER_API_KEY" && p.kind == "openrouter"));
+        assert!(!plans
+            .iter()
+            .any(|p| p.name == "DEBUG" || p.value.as_str() == "short"));
+    }
+
+    #[test]
+    fn named_keys_need_a_provider_and_length() {
+        assert_eq!(
+            plan_named_key("work", "ghp_abcdefghijklmnop".into())
+                .unwrap()
+                .kind,
+            "github"
+        );
+        assert!(plan_named_key("work", "abcdefghijklmnop".into()).is_err());
+        assert!(plan_named_key_as("work", Some("openai"), "abcdefghijklmnop".into()).is_ok());
+        assert!(plan_named_key("gh", "short".into()).is_err());
+        assert!(validate_credential("../x", "github", "abcdefghijklmnop").is_err());
+        assert!(validate_credential("x", "ssh", "abcdefghijklmnop").is_err());
+    }
 }

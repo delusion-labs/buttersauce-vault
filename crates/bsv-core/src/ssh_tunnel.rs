@@ -1,64 +1,52 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpStream, UnixListener, UnixStream};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 
 use crate::audit::Audit;
 use crate::error::{BsvError, Result};
+use crate::guard::SessionGuard;
 use crate::ipc::{read_frame, write_frame};
 use crate::peer::peer_cred;
 use crate::ssh::{host_allowed, ip_is_restricted, test_ssh_allowed, HostPort};
 
+const SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 pub struct TunnelState {
     pub allow: Vec<HostPort>,
-    pub owner_uid: u32,
+    pub guard: SessionGuard,
     pub sock: PathBuf,
     pub audit: Arc<Mutex<Audit>>,
-    pub shutdown: Arc<Notify>,
-    pub live: Arc<AtomicBool>,
 }
 
 pub async fn serve_tunnel(listener: UnixListener, state: Arc<TunnelState>) -> Result<()> {
-    loop {
-        if !state.live.load(Ordering::SeqCst) {
-            close_tunnel_socket(&state);
-            break;
-        }
-        tokio::select! {
-            _ = state.shutdown.notified() => {
-                close_tunnel_socket(&state);
-                break;
+    let mut conns = JoinSet::new();
+    while let Some(accepted) = state.guard.run(listener.accept()).await {
+        let Ok((stream, _)) = accepted else {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            continue;
+        };
+        let st = Arc::clone(&state);
+        state.guard.spawn(&mut conns, async move {
+            if handle_tunnel_client(stream, st).await.is_err() {
+                tracing::debug!("ssh tunnel client failed");
             }
-            accepted = listener.accept() => {
-                let (stream, _) = accepted?;
-                if !state.live.load(Ordering::SeqCst) {
-                    close_tunnel_socket(&state);
-                    break;
-                }
-                let state = Arc::clone(&state);
-                tokio::spawn(async move {
-                    if handle_tunnel_client(stream, state).await.is_err() {
-                        tracing::debug!("ssh tunnel client failed");
-                    }
-                });
-            }
-        }
+        });
     }
-    Ok(())
-}
-
-fn close_tunnel_socket(state: &TunnelState) {
+    drop(listener);
     let _ = std::fs::remove_file(&state.sock);
+    conns.shutdown().await;
+    Ok(())
 }
 
 async fn handle_tunnel_client(mut stream: UnixStream, state: Arc<TunnelState>) -> Result<()> {
     let cred = peer_cred(&stream)?;
-    if cred.uid != state.owner_uid {
+    if !state.guard.owner.covers(&cred) {
         let audit = state.audit.lock().await;
         let _ = audit.append(
             "deny",
@@ -66,7 +54,7 @@ async fn handle_tunnel_client(mut stream: UnixStream, state: Arc<TunnelState>) -
                 "reason": "DENIED_PEER",
                 "socket": "ssh-tunnel",
                 "uid": cred.uid,
-                "owner_uid": state.owner_uid
+                "owner_uid": state.guard.owner.uid
             }),
         );
         crate::siem::current().emit(
@@ -75,19 +63,25 @@ async fn handle_tunnel_client(mut stream: UnixStream, state: Arc<TunnelState>) -
                 "reason": "DENIED_PEER",
                 "socket": "ssh-tunnel",
                 "uid": cred.uid,
-                "owner_uid": state.owner_uid
+                "owner_uid": state.guard.owner.uid
             }),
         );
         write_frame(&mut stream, &json!({ "ok": false, "error": "DENIED_PEER" })).await?;
         return Ok(());
     }
-    let req: Value = read_frame(&mut stream).await?;
+    let req: Value = tokio::time::timeout(SETUP_TIMEOUT, read_frame(&mut stream))
+        .await
+        .map_err(|_| BsvError::msg("tunnel setup timed out"))??;
     let host = req
         .get("host")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let port = req.get("port").and_then(Value::as_u64).unwrap_or(0) as u16;
+    let port = req
+        .get("port")
+        .and_then(Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+        .unwrap_or(0);
     if host.is_empty() || port == 0 {
         deny_connect(&state, &host, port, "malformed connect").await?;
         write_frame(
@@ -137,7 +131,10 @@ async fn handle_tunnel_client(mut stream: UnixStream, state: Arc<TunnelState>) -
         return Ok(());
     }
     let addr = addrs[0];
-    let mut remote = match TcpStream::connect(addr).await {
+    let connected = tokio::time::timeout(SETUP_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
+    let mut remote = match connected {
         Ok(remote) => remote,
         Err(error) => {
             deny_connect(&state, &host, port, &format!("connect failed: {error}")).await?;
@@ -163,10 +160,15 @@ async fn handle_tunnel_client(mut stream: UnixStream, state: Arc<TunnelState>) -
 
 async fn deny_connect(state: &TunnelState, host: &str, port: u16, detail: &str) -> Result<()> {
     let audit = state.audit.lock().await;
+    let reason = if detail == "restricted address" {
+        "restricted-address"
+    } else {
+        "DENIED_POLICY"
+    };
     let _ = audit.append(
         "deny",
         &json!({
-            "reason": "DENIED_POLICY",
+            "reason": reason,
             "socket": "ssh-tunnel",
             "host": host,
             "port": port,
@@ -222,7 +224,7 @@ pub async fn relay_stdio(socket: &str, host: &str, port: u16) -> Result<i32> {
         let _ = writer.shutdown().await;
     });
     let _ = tokio::io::copy(&mut reader, &mut stdout).await;
-    let _ = up.await;
     let _ = stdout.flush().await;
+    up.abort();
     Ok(0)
 }

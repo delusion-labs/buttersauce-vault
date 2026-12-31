@@ -12,6 +12,7 @@ class CheckResult:
     status: str  # PASS | FAIL | NOT SUPPORTED | NOT TESTED | INFO
     summary: str
     raw_log: str = ""
+    details: Dict = field(default_factory=dict)
 
 
 @dataclass
@@ -31,12 +32,14 @@ class ToolContext:
     real_key: str
     services: object  # FakeServices
     repo_root: Path
+    token_kind: str = "broad"  # broad PAT | fine-grained single-repo token
 
 
 class ToolAdapter:
     name: str = ""
     display_name: str = ""
     version: str = ""
+    config_note: str = ""  # HTML describing the tested configuration, shown with the results
 
     def setup(self, ctx: ToolContext) -> Tuple[int, float, str]:
         """Configure the tool in ctx. Returns (step_count, elapsed_seconds, raw_log)."""

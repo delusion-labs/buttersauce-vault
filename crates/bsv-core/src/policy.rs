@@ -63,6 +63,11 @@ struct PolicyPayload<'a> {
 }
 
 impl OrgPolicy {
+    pub fn is_expired(&self) -> bool {
+        self.expires_at
+            .is_some_and(|expires| expires > 0 && now_ts() > expires)
+    }
+
     fn payload(&self) -> PolicyPayload<'_> {
         PolicyPayload {
             org_id: &self.org_id,
@@ -90,6 +95,32 @@ pub fn parse_policy_input(raw: &str) -> Result<OrgPolicy> {
     } else {
         toml::from_str(trimmed).map_err(|error| BsvError::msg(format!("policy toml: {error}")))
     }
+}
+
+/// Parse an unsigned policy for signing. `issued_at` defaults to now, and
+/// unknown fields are refused so a misspelled restriction is not dropped.
+pub fn parse_policy_for_signing(raw: &str) -> Result<OrgPolicy> {
+    let trimmed = raw.trim();
+    let mut doc: serde_json::Value = if trimmed.starts_with('{') {
+        serde_json::from_str(trimmed)
+            .map_err(|error| BsvError::msg(format!("policy json: {error}")))?
+    } else {
+        toml::from_str(trimmed).map_err(|error| BsvError::msg(format!("policy toml: {error}")))?
+    };
+    let fields = doc
+        .as_object_mut()
+        .ok_or_else(|| BsvError::msg("policy must be a table of fields"))?;
+    fields
+        .entry("issued_at")
+        .or_insert_with(|| serde_json::json!(now_ts()));
+    let names: Vec<String> = fields.keys().cloned().collect();
+    let policy: OrgPolicy =
+        serde_json::from_value(doc).map_err(|error| BsvError::msg(format!("policy: {error}")))?;
+    let known = serde_json::to_value(&policy)?;
+    if let Some(unknown) = names.iter().find(|name| known.get(name.as_str()).is_none()) {
+        return Err(BsvError::msg(format!("unknown policy field `{unknown}`")));
+    }
+    Ok(policy)
 }
 
 pub fn signing_bytes(policy: &OrgPolicy) -> Result<Vec<u8>> {
@@ -130,10 +161,8 @@ pub fn verify_policy(policy: &OrgPolicy, pubkey: &VerifyingKey) -> Result<()> {
     pubkey
         .verify(&signing_bytes(policy)?, &signature)
         .map_err(|_| BsvError::msg("policy signature is invalid"))?;
-    if let Some(expires) = policy.expires_at {
-        if expires > 0 && now_ts() > expires {
-            return Err(BsvError::msg("policy is expired"));
-        }
+    if policy.is_expired() {
+        return Err(BsvError::msg("policy is expired"));
     }
     if policy.org_id.is_empty() {
         return Err(BsvError::msg("policy org_id is required"));
@@ -317,4 +346,29 @@ fn now_ts() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod signing_input_tests {
+    use super::*;
+
+    #[test]
+    fn documented_example_signs_and_typos_are_refused() {
+        let guide = include_str!("../../../docs/ENTERPRISE_DEPLOY.md");
+        let example = guide
+            .split("cat > org-policy.toml <<'EOF'\n")
+            .nth(1)
+            .and_then(|rest| rest.split("EOF").next())
+            .expect("example policy in guide");
+        let policy = parse_policy_for_signing(example).expect("example parses");
+        assert!(policy.issued_at > 0);
+        assert!(policy.forbid_github_ssh);
+        let (seed, public) = generate_org_keypair();
+        let signed = sign_policy(policy, &seed).expect("sign");
+        let key = VerifyingKey::from_bytes(&public).expect("key");
+        verify_policy(&signed, &key).expect("verify");
+        let err = parse_policy_for_signing("org_id = \"a\"\npolicy_seq = 1\ndeny_hosts = []")
+            .expect_err("typo");
+        assert!(err.to_string().contains("deny_hosts"));
+    }
 }

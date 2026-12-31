@@ -6,3 +6,4 @@ Exec=buttersauce-vault-desktop
 Icon=buttersauce-vault-desktop
 Terminal=false
 Categories=System;Security;
+Keywords=secrets;credentials;sandbox;bsv;tokens;

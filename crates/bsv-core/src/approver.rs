@@ -128,6 +128,12 @@ impl ChallengeStore {
         Self::default()
     }
 
+    /// Drop every pending challenge and unused grant.
+    pub fn clear(&mut self) {
+        self.pending.clear();
+        self.grants.clear();
+    }
+
     pub fn sweep_expired(&mut self, now: i64) {
         self.pending.retain(|_, ch| ch.expires_at >= now);
         self.grants.retain(|_, g| g.expires_at >= now);
@@ -160,6 +166,11 @@ impl ChallengeStore {
             )));
         }
         self.sweep_expired(issued_at);
+        if serde_json::to_vec(&scope)?.len() > 16 * 1024 {
+            return Err(BsvError::msg(
+                "DENIED_POLICY: approval request is too large",
+            ));
+        }
         if self.pending.len() >= MAX_PENDING_CHALLENGES {
             return Err(BsvError::msg("DENIED_POLICY: too many pending challenges"));
         }

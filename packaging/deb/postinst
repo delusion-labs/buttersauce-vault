@@ -11,8 +11,50 @@ require_bwrap_floor() {
     minor=$(echo "$version" | cut -d. -f2)
     if [ "$major" -lt 0 ] || { [ "$major" -eq 0 ] && [ "$minor" -lt 12 ]; }; then
         echo "buttersauce-vault: bubblewrap $version is below 0.12.0 (CVE-2026-87766)" >&2
-        echo "Debian 13 ships 0.12.0. Stock Ubuntu 24.04 ships 0.9.0 and needs a newer package." >&2
+        echo "Debian 13 (amd64) ships 0.12.0 and is the supported packaged platform." >&2
         exit 1
+    fi
+}
+
+userns_restricted() {
+    restrict_file=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+    [ -r "$restrict_file" ] || return 1
+    [ "$(cat "$restrict_file")" = "1" ]
+}
+
+other_bwrap_profile_present() {
+    profile_dir=/etc/apparmor.d
+    [ -d "$profile_dir" ] || return 1
+    for profile in "$profile_dir"/*; do
+        [ -f "$profile" ] || continue
+        case "$profile" in
+            */buttersauce-vault-bwrap) continue ;;
+        esac
+        if grep -Fq '/usr/bin/bwrap' "$profile" 2>/dev/null; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+install_apparmor_profile() {
+    shipped=/usr/share/buttersauce-vault/buttersauce-vault-bwrap
+    dest=/etc/apparmor.d/buttersauce-vault-bwrap
+    if userns_restricted && ! other_bwrap_profile_present; then
+        if [ -f "$shipped" ]; then
+            mkdir -p /etc/apparmor.d
+            install -m 0644 "$shipped" "$dest"
+            if command -v apparmor_parser >/dev/null 2>&1; then
+                apparmor_parser -r "$dest"
+            fi
+        fi
+        return 0
+    fi
+    if [ -f "$dest" ]; then
+        if command -v apparmor_parser >/dev/null 2>&1; then
+            apparmor_parser -R "$dest" || true
+        fi
+        rm -f "$dest"
     fi
 }
 
@@ -28,13 +70,21 @@ if [ "$1" = "configure" ]; then
         usermod -aG bsv-users "$SUDO_USER" || true
         echo "buttersauce-vault: added $SUDO_USER to group bsv-users; log out and back in before running bsv"
     fi
-    if [ -f /etc/apparmor.d/buttersauce-vault-bwrap ] && command -v apparmor_parser >/dev/null 2>&1; then
-        apparmor_parser -r /etc/apparmor.d/buttersauce-vault-bwrap || true
+    # Older releases left siem.toml readable by bsv-users.
+    siem_config=/etc/buttersauce-vault/siem.toml
+    if [ -f "$siem_config" ] && [ ! -L "$siem_config" ]; then
+        chown root:_bsvault "$siem_config"
+        chmod 0640 "$siem_config"
     fi
-    if command -v systemctl >/dev/null 2>&1; then
-        systemctl daemon-reload || true
-        systemctl enable buttersauce-vaultd.service || true
-        systemctl restart buttersauce-vaultd.service || true
+    install_apparmor_profile
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+        systemctl enable buttersauce-vaultd.service
+        systemctl restart buttersauce-vaultd.service
+        if ! systemctl is-active --quiet buttersauce-vaultd.service; then
+            echo "buttersauce-vault: buttersauce-vaultd.service failed to start" >&2
+            exit 1
+        fi
     fi
 fi
 

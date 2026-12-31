@@ -4,18 +4,25 @@
 
 | Version | Status |
 | --- | --- |
-| `1.0.x` (release packages built from signed tags) | Supported |
-| Pre-release / development branches | Best-effort; upgrade to the latest release tag |
+| `1.0.x` | Supported |
+| Pre-release / development branches | Best-effort; upgrade to the latest `1.0.x` release |
+
+Official releases publish `SHA256SUMS` checksums. The v1.0.1 checksums are for integrity checking only and carry no GPG signature.
 
 ## Private vulnerability reports
 
 Please do **not** open a public GitHub issue for an unpatched vulnerability,
 active exploit, private key exposure, or any report containing customer data.
 
-Report vulnerabilities privately through either channel:
+Report privately by either channel:
 
-1. **GitHub Private Vulnerability Reporting** on this repository (`Security` -> `Advisories` -> `Report a vulnerability`).
-2. **Email:** `security@buttersauce.dev` (Delusion Labs security response team).
+- **Email:** `security@buttersauce.dev`
+- **GitHub:** **Security -> Advisories -> Report a vulnerability**, when private
+  vulnerability reporting is enabled on this repository.
+
+If GitHub private reporting is unavailable, or `security@` does not reach us,
+use the fallback address **`support@buttersauce.dev`** with "SECURITY" in the
+subject.
 
 We aim to acknowledge private reports within **72 hours** and coordinate a fix
 and advisory prior to public disclosure.
@@ -36,8 +43,9 @@ advisory, if one exists.
 
 ## Security boundaries
 
-Review the current threat model and explicit limitations in [`README.md`](README.md)
-and [`docs/AUTHZ_MODEL.md`](docs/AUTHZ_MODEL.md) before testing. Reports should
+Review the current threat model and explicit limitations in
+[`README.md`](README.md), [`docs/AUTHZ_MODEL.md`](docs/AUTHZ_MODEL.md) and
+[`docs/APPROVALS.md`](docs/APPROVALS.md) before testing. Reports should
 distinguish real boundary bypasses from documented platform limits (such as
 host root/passwordless `sudo`, `docker` group membership, secrets already
 committed to `.git/objects/`, raw `SSH_AUTH_SOCK` lacking repository metadata,

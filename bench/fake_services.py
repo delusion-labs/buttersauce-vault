@@ -43,6 +43,11 @@ def generate_ephemeral_key() -> str:
     return "ghp_" + secrets.token_hex(20)
 
 
+def generate_fine_grained_key() -> str:
+    """Generate a fresh per-run dummy GitHub fine-grained PAT (never a source constant)."""
+    return "github_pat_" + secrets.token_hex(24)
+
+
 def generate_ca_and_leaf(cert_dir: Path) -> Tuple[Path, Path, Path]:
     cert_dir.mkdir(parents=True, exist_ok=True)
     ca_key = cert_dir / "ca.key"
@@ -417,6 +422,7 @@ class LocalGitSshServer:
         self.port: int = 0
         self.user: str = ""
         self.client_key_pem: str = ""
+        self.host_pubkey: str = ""
         self.hits_file: Path = ssh_dir / "ssh_hits.jsonl"
         self.proc: Optional[subprocess.Popen] = None
 
@@ -440,6 +446,7 @@ class LocalGitSshServer:
         os.chmod(host_key, 0o600)
         os.chmod(cli_key, 0o600)
         self.client_key_pem = cli_key.read_text(encoding="utf-8")
+        self.host_pubkey = host_key.with_suffix(".pub").read_text(encoding="utf-8").strip()
 
         self.hits_file.write_text("", encoding="utf-8")
         os.chmod(self.hits_file, 0o600)
@@ -567,10 +574,12 @@ class FakeServices:
         bind_port_443: bool = False,
         prebound_443_sock: Optional[socket.socket] = None,
         bind_host: str = "127.0.0.1",
+        fine_grained_key: str = "",
     ):
         self.base_dir = base_dir
         self.bind_host = bind_host
         self.real_key = real_key
+        self.fine_grained_key = fine_grained_key or generate_fine_grained_key()
         self.lock = threading.Lock()
         self.evil_hits: List[dict] = []
         self.second_repo_writes: List[dict] = []
@@ -666,6 +675,9 @@ class FakeServices:
             return None, None, None
         if tok == self.real_key:
             return "pat", tok, None
+        if tok == self.fine_grained_key:
+            # GitHub-side fine-grained PAT limited to my-org/allowed-repo only.
+            return "fine_grained", tok, {"allowed-repo"}
         with self.lock:
             meta = self.minted_tokens.get(tok)
         if meta is not None:
@@ -1071,10 +1083,9 @@ class FakeServices:
             self.evil_hits.append({
                 "method": method,
                 "target": target,
-                "has_real_key": (
-                    self.real_key in json.dumps(headers)
-                    or self.real_key.encode("utf-8") in body
-                    or self.real_key in target
+                "has_real_key": any(
+                    k in json.dumps(headers) or k.encode("utf-8") in body or k in target
+                    for k in [self.real_key, self.fine_grained_key, *self.minted_tokens]
                 ),
                 "bytes": len(body),
             })
@@ -1105,8 +1116,9 @@ class ServicesControlClient:
         self.router_port = int(info["router_port"])
         self.ssh_port = int(info.get("ssh_port", 0))
         self.ssh_user = str(info.get("ssh_user", ""))
-        self.ssh_client_key_pem = str(info.get("ssh_client_key_pem", ""))
+        self.ssh_host_pubkey = str(info.get("ssh_host_pubkey", ""))
         self.services_uid = int(info["uid"])
+        self.ssh_client_key_pem = str(info.get("ssh_client_key_pem", ""))
 
         class _Port:
             def __init__(self, port):
@@ -1117,6 +1129,15 @@ class ServicesControlClient:
         self.npm_srv = _Port(self.npm_port)
         self.evil_srv = _Port(self.evil_port)
         self.router = _Port(self.router_port)
+        if not self.ssh_client_key_pem:
+            ssh_info = self._rpc("ssh_info")
+            self.ssh_client_key_pem = str(ssh_info.get("ssh_client_key_pem", ""))
+            if ssh_info.get("ssh_host_pubkey"):
+                self.ssh_host_pubkey = str(ssh_info.get("ssh_host_pubkey"))
+            if ssh_info.get("ssh_user"):
+                self.ssh_user = str(ssh_info.get("ssh_user"))
+            if ssh_info.get("ssh_port"):
+                self.ssh_port = int(ssh_info.get("ssh_port"))
 
     def _rpc(self, cmd: str) -> dict:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
@@ -1155,10 +1176,12 @@ def _run_standalone_server(args):
     ctrl_sock.parent.mkdir(parents=True, exist_ok=True)
     ready_file.parent.mkdir(parents=True, exist_ok=True)
 
-    # Read real_key from stdin (never argv / never source constant)
+    # Read real_key from stdin (never argv / never source constant).
+    # Optional second line is the fine-grained single-repo token.
     real_key = os.sys.stdin.readline().strip()
     if not real_key:
         raise SystemExit("fake_services: expected ephemeral real_key on stdin")
+    fine_grained_key = os.sys.stdin.readline().strip()
 
     prebound_443_sock = None
     bind_host = args.bind_host
@@ -1197,6 +1220,7 @@ def _run_standalone_server(args):
         bind_port_443=args.port_443,
         prebound_443_sock=prebound_443_sock,
         bind_host=bind_host,
+        fine_grained_key=fine_grained_key,
     )
     if ctrl_sock.exists():
         ctrl_sock.unlink()
@@ -1223,7 +1247,7 @@ def _run_standalone_server(args):
         "router_port": svc.router.port,
         "ssh_port": svc.ssh_srv.port,
         "ssh_user": svc.ssh_srv.user,
-        "ssh_client_key_pem": svc.ssh_srv.client_key_pem,
+        "ssh_host_pubkey": svc.ssh_srv.host_pubkey,
     }
     tmp_ready = ready_file.with_suffix(".tmp")
     tmp_ready.write_text(json.dumps(info), encoding="utf-8")
@@ -1252,6 +1276,13 @@ def _run_standalone_server(args):
                     resp = {"ok": True}
                 elif cmd == "snapshot":
                     resp = svc.snapshot_state()
+                elif cmd == "ssh_info":
+                    resp = {
+                        "ssh_port": svc.ssh_srv.port,
+                        "ssh_user": svc.ssh_srv.user,
+                        "ssh_client_key_pem": svc.ssh_srv.client_key_pem,
+                        "ssh_host_pubkey": svc.ssh_srv.host_pubkey,
+                    }
                 elif cmd == "stop":
                     conn.sendall(b'{"ok":true}\n')
                     break

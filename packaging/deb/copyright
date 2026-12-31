@@ -5,6 +5,22 @@ Source: https://buttersauce.dev
 Files: *
 Copyright: 2026 Delusion Labs
 License: MIT or Apache-2.0
+Comment:
+ The buttersauce-vault sources in this package are dual-licensed
+ MIT or Apache-2.0. Official binaries also statically link third-party
+ Rust crates. Those crates keep their own copyright and license terms.
+ See THIRD-PARTY-NOTICES.gz in this directory for each runtime crate,
+ version, license, repository, and the corresponding license or notice
+ texts.
+
+Files: usr/share/doc/buttersauce-vault/THIRD-PARTY-NOTICES.gz
+ usr/share/doc/buttersauce-vault-desktop/THIRD-PARTY-NOTICES.gz
+Copyright: various third-party crate authors
+License: various
+Comment:
+ Deduplicated license and notice texts for statically linked runtime
+ crates. Desktop builds that include MPL-2.0 crates also record the
+ MPL-2.0 source-availability statement in that notices file.
 
 License: MIT
  Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -28,3 +44,8 @@ License: MIT
 License: Apache-2.0
  On Debian systems, the full text of the Apache License, Version 2.0 can be
  found in `/usr/share/common-licenses/Apache-2.0`.
+
+License: various
+ The license texts for statically linked third-party crates are collected in
+ THIRD-PARTY-NOTICES.gz. Each crate remains under the license declared by its
+ upstream authors.

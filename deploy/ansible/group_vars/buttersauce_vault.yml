@@ -1,6 +1,8 @@
 ---
-bsv_deb_src: /tmp/buttersauce-vault_1.0.0_amd64.deb
+bsv_deb_src: /tmp/buttersauce-vault_1.0.1_amd64.deb
+bsv_deb_sha256: ""
 bsv_org_pubkey_src: /secure/org-pubkey
 bsv_policy_src: /secure/org-policy.bsvpolicy
-bsv_license_src: /secure/team.license.json
-bsv_siem_config_src: /secure/siem.toml
+bsv_license_src: "" # optional, e.g. /secure/team.license.json
+bsv_siem_config_src: "" # optional, e.g. /secure/siem.toml
+bsv_users: []

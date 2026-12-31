@@ -1,39 +1,58 @@
+use std::path::{Path, PathBuf};
+
+use bsv_core::audit_export::{self, write_private};
 use bsv_core::client::Client;
 use bsv_core::import::{
-    confirm_plans, confirm_shred, plan_env, plan_gh, plan_named_key, shred_sources,
+    confirm_plans, confirm_shred, plan_env, plan_gh, plan_named_key_as, shred_sources,
 };
 use bsv_core::profiles::Profile;
 use bsv_core::session::default_cwd;
 use clap::{Parser, Subcommand};
 use serde_json::json;
 
+use crate::approval::{self, call_gated, ApprovalOpts};
 #[cfg(feature = "broker")]
 use crate::broker::{broker_via_daemon, BrokerFormat, BrokerOpts};
 use crate::drill::run_drill_opts;
 use crate::error::{BsvError, Result};
 use crate::passphrase::passphrase_from_env_or_prompt;
-use crate::run::{ensure_daemon, ensure_unlocked, run_via_daemon_opts, RunOpts};
+use crate::run::{ensure_daemon, ensure_unlocked, ensure_unlocked_prompt, run_session, RunOpts};
 use crate::ssh_relay::run_ssh_relay;
 
 #[derive(Parser, Debug)]
 #[command(
     name = "bsv",
+    version,
     about = "Buttersauce Vault — local credential-injection broker"
 )]
 pub struct Cli {
+    /// Sign approval requests with this bsv-approver key file
+    #[arg(long, global = true, env = "BSV_APPROVER_KEY", value_name = "FILE")]
+    pub approver_key: Option<PathBuf>,
+    /// Exchange approval requests and signatures through this directory
+    #[arg(long, global = true, env = "BSV_APPROVAL_DIR", value_name = "DIR")]
+    pub approval_dir: Option<PathBuf>,
+    /// Use a grant previously obtained with `bsv approve`
+    #[arg(long, global = true, value_name = "ID")]
+    pub approval_grant: Option<String>,
     #[command(subcommand)]
     pub command: Commands,
 }
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
+    /// Create the vault
     Init,
+    /// Unlock the vault for 15 minutes
     Unlock,
+    /// Lock the vault and end every running session
     Lock,
+    /// Show vault and daemon status
     Status {
         #[arg(long)]
         json: bool,
     },
+    /// Import credentials from gh, env, key or ssh
     Import {
         source: String,
         path: Option<String>,
@@ -43,9 +62,16 @@ pub enum Commands {
         shred: bool,
         #[arg(long)]
         name: Option<String>,
+        /// Provider of a key: github, openai, anthropic, gemini or openrouter
+        #[arg(long)]
+        kind: Option<String>,
         #[arg(long = "allow-ssh-host")]
         allow_ssh_host: Vec<String>,
+        /// known_hosts file with host keys to pin for an SSH key
+        #[arg(long, value_name = "FILE")]
+        known_hosts: Option<PathBuf>,
     },
+    /// Import a GitHub App limited to one repository
     ImportGithubApp {
         #[arg(long)]
         name: String,
@@ -59,12 +85,15 @@ pub enum Commands {
         permissions: Vec<String>,
         #[arg(long = "key-file")]
         key_file: String,
-        #[arg(long = "approval-grant")]
-        approval_grant: Option<String>,
     },
+    /// Run a command in the sandbox with vault credentials
     Run {
+        /// github, llm, pkg, ssh, a comma-separated mix, or `agent` (github,llm)
         #[arg(long)]
         profile: String,
+        /// Use this stored credential when several of one kind exist
+        #[arg(long)]
+        secret: Option<String>,
         #[arg(long = "allow", alias = "allow-host")]
         allow: Vec<String>,
         #[arg(long = "allow-ssh-host")]
@@ -73,8 +102,7 @@ pub enum Commands {
         ssh_key: Option<String>,
         #[arg(long = "github-app")]
         github_app: Option<String>,
-        #[arg(long = "approval-grant")]
-        approval_grant: Option<String>,
+        /// Queue the approval request for another terminal or the desktop app
         #[arg(long)]
         require_approval: bool,
         #[arg(long, default_value_t = 600)]
@@ -116,6 +144,7 @@ pub enum Commands {
         #[arg(last = true)]
         cmd: Vec<String>,
     },
+    /// Internal SSH relay used inside the sandbox
     SshRelay {
         #[arg(long)]
         socket: String,
@@ -124,25 +153,34 @@ pub enum Commands {
         #[arg(long)]
         port: u16,
     },
+    /// Run the offline self-test
     Drill {
         /// Refuse to prompt or read BSV_PASSPHRASE when the vault is locked; exit non-zero immediately.
         #[arg(long = "no-unlock")]
         no_unlock: bool,
     },
+    #[command(args_conflicts_with_subcommands = true)]
+    /// Show, verify or export the audit log
     Audit {
         #[command(subcommand)]
         command: Option<AuditCmd>,
-        #[arg(long)]
-        verify: bool,
+        /// Verify the live ledger, or an exported bundle when a path is given
+        #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "BUNDLE")]
+        verify: Option<String>,
+        /// Public key (hex or file) that must have signed the bundle
+        #[arg(long, requires = "verify")]
+        pubkey: Option<String>,
         #[arg(long = "export-signed")]
         export_signed: Option<String>,
         #[arg(long)]
         out: Option<String>,
     },
+    /// Manage signed organization policy
     Policy {
         #[command(subcommand)]
         command: PolicyCmd,
     },
+    /// Install organization policy, license and SIEM settings (root)
     Enroll {
         #[arg(long = "org-pubkey")]
         org_pubkey: Option<String>,
@@ -155,29 +193,37 @@ pub enum Commands {
         #[arg(long = "non-interactive")]
         non_interactive: bool,
     },
+    /// Back up or restore the vault
     Vault {
         #[command(subcommand)]
         command: VaultCmd,
     },
+    /// List stored credentials
     List,
-    Rm {
-        name: String,
-    },
+    /// Delete a stored credential
+    Rm { name: String },
+    /// Show or install a license
     License {
         #[command(subcommand)]
         command: LicenseCmd,
     },
+    /// Manage paired approvers
     Approver {
         #[command(subcommand)]
         command: ApproverCmd,
     },
+    /// Submit a signature from bsv-approver
     Approve {
+        /// `bsvs1.…` signature, or a challenge id with --key-id and --signature
         challenge_id: String,
-        #[arg(long = "key-id")]
-        key_id: String,
-        #[arg(long)]
-        signature: String,
+        #[arg(long = "key-id", requires = "signature")]
+        key_id: Option<String>,
+        #[arg(long, requires = "key_id")]
+        signature: Option<String>,
     },
+    /// List sessions waiting for approval (`bsv run --require-approval`)
+    Pending,
+    /// Request a challenge for a hand-built scope
     ApproveChallenge {
         #[arg(long)]
         action: String,
@@ -204,6 +250,7 @@ pub enum Commands {
 
 #[derive(Subcommand, Debug)]
 pub enum ApproverCmd {
+    /// Trust an approver public key
     Pair {
         #[arg(long)]
         label: String,
@@ -216,30 +263,36 @@ pub enum ApproverCmd {
         #[arg(long)]
         signature: Option<String>,
     },
+    /// List paired approvers
     List,
+    /// Remove a paired approver
     Remove {
         key_id: String,
-        #[arg(long)]
-        challenge: String,
-        #[arg(long = "signer-key-id")]
-        signer_key_id: String,
-        #[arg(long)]
-        signature: String,
+        #[arg(long, requires_all = ["signer_key_id", "signature"])]
+        challenge: Option<String>,
+        #[arg(long = "signer-key-id", requires = "challenge")]
+        signer_key_id: Option<String>,
+        #[arg(long, requires = "challenge")]
+        signature: Option<String>,
     },
 }
 
 #[derive(Subcommand, Debug)]
 pub enum LicenseCmd {
+    /// Show the installed license
     Status,
+    /// Install a license file
     Set { path: String },
 }
 
 #[derive(Subcommand, Debug)]
 pub enum PolicyCmd {
+    /// Create an organization signing key
     Keygen {
         #[arg(long = "out-dir")]
         out_dir: String,
     },
+    /// Sign a policy
     Sign {
         #[arg(long)]
         input: String,
@@ -248,21 +301,34 @@ pub enum PolicyCmd {
         #[arg(long)]
         out: String,
     },
+    /// Verify a signed policy
     Verify {
         file: String,
         #[arg(long)]
         pubkey: String,
     },
+    /// Show the active policy
     Show,
 }
 
 #[derive(Subcommand, Debug)]
 pub enum AuditCmd {
+    /// Write a signed export into a new directory
     Export {
         #[arg(long)]
         out: String,
+        /// First day (YYYY-MM-DD, UTC) or Unix timestamp to include
+        #[arg(long)]
+        since: Option<String>,
+        /// Last day (YYYY-MM-DD, UTC) or Unix timestamp to include
+        #[arg(long)]
+        until: Option<String>,
     },
+    /// Emit a checkpoint of the chain head
     Checkpoint,
+    /// Print the public key that signs this vault's audit exports
+    Pubkey,
+    /// Verify an exported bundle with a given key
     VerifyBundle {
         path: String,
         #[arg(long)]
@@ -272,10 +338,12 @@ pub enum AuditCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum VaultCmd {
+    /// Write an encrypted backup
     Export {
         #[arg(long)]
         out: String,
     },
+    /// Restore credentials from an encrypted backup
     Restore {
         #[arg(long = "in")]
         input: String,
@@ -285,6 +353,11 @@ pub enum VaultCmd {
 }
 
 pub async fn dispatch(cli: Cli) -> Result<i32> {
+    approval::configure(ApprovalOpts {
+        key: cli.approver_key,
+        dir: cli.approval_dir,
+        grant: cli.approval_grant,
+    });
     match cli.command {
         Commands::Init => cmd_init().await,
         Commands::Unlock => cmd_unlock().await,
@@ -296,8 +369,22 @@ pub async fn dispatch(cli: Cli) -> Result<i32> {
             yes,
             shred,
             name,
+            kind,
             allow_ssh_host,
-        } => cmd_import(&source, path, yes, shred, name, allow_ssh_host).await,
+            known_hosts,
+        } => {
+            cmd_import(
+                &source,
+                path,
+                yes,
+                shred,
+                name,
+                kind,
+                allow_ssh_host,
+                known_hosts,
+            )
+            .await
+        }
         Commands::ImportGithubApp {
             name,
             app_id,
@@ -305,7 +392,6 @@ pub async fn dispatch(cli: Cli) -> Result<i32> {
             repo,
             permissions,
             key_file,
-            approval_grant,
         } => {
             cmd_import_github_app(
                 &name,
@@ -314,28 +400,27 @@ pub async fn dispatch(cli: Cli) -> Result<i32> {
                 &repo,
                 permissions,
                 &key_file,
-                approval_grant,
             )
             .await
         }
         Commands::Run {
             profile,
+            secret,
             allow,
             allow_ssh_host,
             ssh_key,
             github_app,
-            approval_grant,
             require_approval,
             timeout,
             cmd,
         } => {
             cmd_run(
                 &profile,
+                secret,
                 allow,
                 allow_ssh_host,
                 ssh_key,
                 github_app,
-                approval_grant,
                 require_approval,
                 timeout,
                 cmd,
@@ -379,9 +464,10 @@ pub async fn dispatch(cli: Cli) -> Result<i32> {
         Commands::Audit {
             command,
             verify,
+            pubkey,
             export_signed,
             out,
-        } => cmd_audit(command, verify, export_signed, out).await,
+        } => cmd_audit(command, verify, pubkey, export_signed, out).await,
         Commands::Policy { command } => cmd_policy(command).await,
         Commands::Enroll {
             org_pubkey,
@@ -402,7 +488,16 @@ pub async fn dispatch(cli: Cli) -> Result<i32> {
             challenge_id,
             key_id,
             signature,
-        } => cmd_approve(&challenge_id, &key_id, &signature).await,
+        } => match (key_id, signature) {
+            (Some(key_id), Some(signature)) => {
+                cmd_approve(&challenge_id, &key_id, &signature).await
+            }
+            _ => {
+                let sub = bsv_core::signer::decode_signature(&challenge_id)?;
+                cmd_approve(&sub.challenge_id, &sub.key_id, &sub.signature).await
+            }
+        },
+        Commands::Pending => cmd_pending().await,
         Commands::ApproveChallenge {
             action,
             host,
@@ -547,13 +642,16 @@ fn bwrap_status() -> serde_json::Value {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn cmd_import(
     source: &str,
     path: Option<String>,
     yes: bool,
     shred: bool,
     name: Option<String>,
+    kind: Option<String>,
     allow_ssh_host: Vec<String>,
+    known_hosts: Option<PathBuf>,
 ) -> Result<i32> {
     let (client, _guard) = client().await?;
     let passphrase = passphrase_from_env_or_prompt(false)?;
@@ -566,6 +664,7 @@ async fn cmd_import(
             yes,
             name,
             allow_ssh_host,
+            known_hosts,
         )
         .await;
     }
@@ -574,7 +673,14 @@ async fn cmd_import(
     }
     let cwd = default_cwd()?;
     let plans = match source {
-        "gh" => plan_gh()?,
+        "gh" => match plan_gh() {
+            Ok(plans) => plans,
+            // Newer gh keeps the token in the system keyring.
+            Err(error) => match bsv_sandbox::gh_auth_token() {
+                Ok(token) => vec![plan_named_key_as("gh", Some("github"), token)?],
+                Err(fallback) => return Err(BsvError::msg(format!("{error}; {fallback}"))),
+            },
+        },
         "env" => plan_env(&cwd)?,
         "key" => {
             let key_name = name.ok_or_else(|| BsvError::msg("bsv import key requires --name"))?;
@@ -584,7 +690,11 @@ async fn cmd_import(
                 rpassword::prompt_password("Secret value: ")
                     .map_err(|error| BsvError::msg(format!("secret prompt failed: {error}")))?
             });
-            vec![plan_named_key(&key_name, value.to_string())?]
+            vec![plan_named_key_as(
+                &key_name,
+                kind.as_deref(),
+                value.to_string(),
+            )?]
         }
         other => return Err(BsvError::msg(format!("unknown import source `{other}`"))),
     };
@@ -602,15 +712,15 @@ async fn cmd_import(
             })
         })
         .collect();
-    let imported = client
-        .call(
-            "Import",
-            json!({
-                "items": items,
-                "vault_passphrase": passphrase.as_str()
-            }),
-        )
-        .await?;
+    let imported = call_gated(
+        &client,
+        "Import",
+        json!({
+            "items": items,
+            "vault_passphrase": passphrase.as_str()
+        }),
+    )
+    .await?;
     let count = imported
         .get("imported")
         .and_then(|v| v.as_array())
@@ -631,6 +741,7 @@ async fn cmd_import_ssh(
     yes: bool,
     name: Option<String>,
     allow_ssh_host: Vec<String>,
+    known_hosts: Option<PathBuf>,
 ) -> Result<i32> {
     let path = path.ok_or_else(|| BsvError::msg("bsv import ssh requires a key path"))?;
     let key = zeroize::Zeroizing::new(std::fs::read_to_string(&path)?);
@@ -672,7 +783,10 @@ async fn cmd_import_ssh(
         }
         body["passphrase"] = serde_json::Value::String(key_pass.to_string());
     }
-    let imported = client.call("ImportSsh", body).await?;
+    if let Some(file) = known_hosts {
+        body["known_hosts"] = json!(std::fs::read_to_string(file)?);
+    }
+    let imported = call_gated(client, "ImportSsh", body).await?;
     println!(
         "imported ssh key {} fingerprint={}",
         imported
@@ -695,14 +809,13 @@ async fn cmd_import_github_app(
     repo: &str,
     permissions: Vec<String>,
     key_file: &str,
-    approval_grant: Option<String>,
 ) -> Result<i32> {
     let (client, _guard) = client().await?;
     let passphrase = passphrase_from_env_or_prompt(false)?;
     ensure_unlocked(&client, &passphrase).await?;
     let pem = zeroize::Zeroizing::new(std::fs::read_to_string(key_file)?);
     let parsed_perms = bsv_core::github_app::parse_permissions(&permissions)?;
-    let mut body = json!({
+    let body = json!({
         "name": name,
         "app_id": app_id,
         "installation_id": installation_id,
@@ -711,10 +824,7 @@ async fn cmd_import_github_app(
         "pem": pem.as_str(),
         "vault_passphrase": passphrase.as_str()
     });
-    if let Some(grant) = approval_grant {
-        body["approval_grant"] = json!(grant);
-    }
-    let imported = client.call("ImportGithubApp", body).await?;
+    let imported = call_gated(&client, "ImportGithubApp", body).await?;
     println!(
         "imported github app {} repo={}",
         imported
@@ -732,36 +842,37 @@ async fn cmd_import_github_app(
 #[allow(clippy::too_many_arguments)]
 async fn cmd_run(
     profile: &str,
+    secret: Option<String>,
     allow: Vec<String>,
     allow_ssh_host: Vec<String>,
     ssh_key: Option<String>,
     github_app: Option<String>,
-    approval_grant: Option<String>,
     require_approval: bool,
     timeout: u64,
     cmd: Vec<String>,
 ) -> Result<i32> {
-    let profile = Profile::parse(profile)?;
-    if profile == Profile::Drill {
+    let profiles = Profile::parse_set(profile)?;
+    if profiles.contains(&Profile::Drill) {
         return Err(BsvError::msg("use `bsv drill` for the drill profile"));
     }
     let (client, _guard) = client().await?;
-    let passphrase = passphrase_from_env_or_prompt(false)?;
-    ensure_unlocked(&client, &passphrase).await?;
-    let outcome = run_via_daemon_opts(
+    ensure_unlocked_prompt(&client).await?;
+    let outcome = run_session(
         &client,
         RunOpts {
-            profile: profile.as_str().to_string(),
+            profile: Profile::set_name(&profiles),
             allow,
             allow_ssh_host,
             ssh_key,
             github_app,
-            approval_grant,
+            approval_grant: None,
             argv: cmd,
             cwd: default_cwd()?,
             timeout_s: timeout,
             require_approval,
         },
+        secret,
+        bsv_sandbox::IoMode::detect(),
     )
     .await?;
     if outcome.tripwire {
@@ -793,17 +904,16 @@ async fn cmd_broker(
             "bsv broker requires a command after `--` (refusing to print session info and exit early with orphaned sockets)",
         ));
     }
-    let profile = Profile::parse(profile)?;
-    if profile == Profile::Drill {
+    let profiles = Profile::parse_set(profile)?;
+    if profiles.contains(&Profile::Drill) {
         return Err(BsvError::msg("use `bsv drill` for the drill profile"));
     }
     let (client, _guard) = client().await?;
-    let passphrase = passphrase_from_env_or_prompt(false)?;
-    ensure_unlocked(&client, &passphrase).await?;
+    ensure_unlocked_prompt(&client).await?;
     let outcome = broker_via_daemon(
         &client,
         BrokerOpts {
-            profile: profile.as_str().to_string(),
+            profile: Profile::set_name(&profiles),
             secret,
             allow,
             allow_ssh_host,
@@ -830,39 +940,65 @@ async fn cmd_broker(
 
 async fn cmd_audit(
     command: Option<AuditCmd>,
-    verify: bool,
+    verify: Option<String>,
+    pubkey: Option<String>,
     export_signed: Option<String>,
     out: Option<String>,
 ) -> Result<i32> {
-    if let Some(AuditCmd::VerifyBundle { path, pubkey }) = command {
-        return cmd_audit_verify_bundle(&path, &pubkey);
+    let mut export = export_signed.or(out).map(|path| (path, None, None));
+    match command {
+        Some(AuditCmd::VerifyBundle { path, pubkey }) => {
+            return cmd_audit_verify_bundle(&path, Some(&pubkey)).await;
+        }
+        Some(AuditCmd::Checkpoint) => {
+            let (client, _guard) = client().await?;
+            let cp = client.call("AuditCheckpoint", json!({})).await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&cp)
+                    .map_err(|error| BsvError::msg(error.to_string()))?
+            );
+            return Ok(0);
+        }
+        Some(AuditCmd::Pubkey) => {
+            println!("{}", audit_pubkey().await?);
+            return Ok(0);
+        }
+        Some(AuditCmd::Export { out, since, until }) => {
+            let since = since
+                .map(|t| audit_export::parse_time(&t, false))
+                .transpose()?;
+            let until = until
+                .map(|t| audit_export::parse_time(&t, true))
+                .transpose()?;
+            export = Some((out, since, until));
+        }
+        None => {}
     }
-    if matches!(command, Some(AuditCmd::Checkpoint)) {
-        let (client, _guard) = client().await?;
-        let cp = client.call("AuditCheckpoint", json!({})).await?;
+    if let Some(path) = verify.as_deref() {
+        if !path.is_empty() {
+            return cmd_audit_verify_bundle(path, pubkey.as_deref()).await;
+        }
+        if pubkey.is_some() {
+            return Err(BsvError::msg("--pubkey needs a bundle path after --verify"));
+        }
+    }
+    let (client, _guard) = client().await?;
+    if let Some((path, since, until)) = export {
+        warn_if_license_expired(&client).await?;
+        let done = audit_export::download(&client, Path::new(&path), since, until).await?;
         println!(
-            "{}",
-            serde_json::to_string_pretty(&cp).map_err(|error| BsvError::msg(error.to_string()))?
+            "wrote signed audit bundle to {path} rows={} segments={} tip={}",
+            done.rows, done.segments, done.chain_tail
         );
         return Ok(0);
     }
-    let export_path = match command {
-        Some(AuditCmd::Export { out }) => Some(out),
-        _ => export_signed.or(out),
-    };
-    let (client, _guard) = client().await?;
-    if let Some(path) = export_path {
-        warn_if_license_expired(&client).await?;
-        let bundle = client.call("AuditExportSigned", json!({})).await?;
-        let bytes =
-            serde_json::to_vec_pretty(&bundle).map_err(|error| BsvError::msg(error.to_string()))?;
-        std::fs::write(&path, bytes)?;
-        println!("wrote signed audit bundle to {path}");
-        return Ok(0);
-    }
-    if verify {
-        client.call("AuditVerify", json!({})).await?;
-        println!("audit chain ok");
+    if verify.is_some() {
+        let checked = client.call("AuditVerify", json!({})).await?;
+        println!(
+            "audit chain ok rows={}",
+            checked.get("rows").and_then(|v| v.as_i64()).unwrap_or(0)
+        );
         return Ok(0);
     }
     let body = client.call("AuditList", json!({ "limit": 1000 })).await?;
@@ -884,8 +1020,7 @@ async fn cmd_audit(
 
 async fn cmd_list() -> Result<i32> {
     let (client, _guard) = client().await?;
-    let passphrase = passphrase_from_env_or_prompt(false)?;
-    ensure_unlocked(&client, &passphrase).await?;
+    ensure_unlocked_prompt(&client).await?;
     let body = client.call("List", json!({})).await?;
     if let Some(secrets) = body.get("secrets").and_then(|v| v.as_array()) {
         for item in secrets {
@@ -901,11 +1036,20 @@ async fn cmd_list() -> Result<i32> {
                         .unwrap_or("")
                 );
             } else {
+                let hosts: Vec<&str> = item
+                    .get("hosts")
+                    .and_then(|v| v.as_array())
+                    .map(|h| h.iter().filter_map(|h| h.as_str()).collect())
+                    .unwrap_or_default();
+                let scope = match item.get("repo").and_then(|v| v.as_str()) {
+                    Some(repo) => format!("repo={repo}"),
+                    None if hosts.is_empty() => "hosts=none (unusable)".into(),
+                    None => format!("hosts={}", hosts.join(",")),
+                };
                 println!(
-                    "{}\tkind={}\tphantom={}",
+                    "{}\tkind={}\t{scope}",
                     item.get("name").and_then(|v| v.as_str()).unwrap_or(""),
-                    item.get("kind").and_then(|v| v.as_str()).unwrap_or(""),
-                    item.get("phantom").and_then(|v| v.as_str()).unwrap_or("")
+                    item.get("kind").and_then(|v| v.as_str()).unwrap_or("")
                 );
             }
         }
@@ -951,12 +1095,12 @@ async fn cmd_rm(name: &str) -> Result<i32> {
     let (client, _guard) = client().await?;
     let passphrase = passphrase_from_env_or_prompt(false)?;
     ensure_unlocked(&client, &passphrase).await?;
-    client
-        .call(
-            "Rm",
-            json!({ "name": name, "vault_passphrase": passphrase.as_str() }),
-        )
-        .await?;
+    call_gated(
+        &client,
+        "Rm",
+        json!({ "name": name, "vault_passphrase": passphrase.as_str() }),
+    )
+    .await?;
     println!("removed {name}");
     Ok(0)
 }
@@ -984,12 +1128,13 @@ async fn cmd_approver(command: ApproverCmd) -> Result<i32> {
                 let passphrase = passphrase_from_env_or_prompt(false)?;
                 body["vault_passphrase"] = json!(passphrase.as_str());
             }
-            let rec = client.call("ApproverPair", body).await?;
+            let rec = call_gated(&client, "ApproverPair", body).await?;
             println!(
                 "paired approver {} key_id={}",
                 rec.get("label").and_then(|v| v.as_str()).unwrap_or(&label),
                 rec.get("key_id").and_then(|v| v.as_str()).unwrap_or("-")
             );
+            eprintln!("Every session and vault change now needs a signature from a paired approver. Keep a backup of the key; see APPROVALS.md.");
             Ok(0)
         }
         ApproverCmd::List => {
@@ -1024,23 +1169,43 @@ async fn cmd_approver(command: ApproverCmd) -> Result<i32> {
             signer_key_id,
             signature,
         } => {
-            client
-                .call(
-                    "ApproverRemove",
-                    json!({
-                        "key_id": key_id,
-                        "approval": {
-                            "challenge_id": challenge,
-                            "key_id": signer_key_id,
-                            "signature": signature
-                        }
-                    }),
-                )
-                .await?;
+            let mut body = json!({ "key_id": key_id });
+            if let (Some(challenge_id), Some(signer), Some(signature)) =
+                (challenge, signer_key_id, signature)
+            {
+                body["approval"] = json!({
+                    "challenge_id": challenge_id,
+                    "key_id": signer,
+                    "signature": signature
+                });
+            }
+            call_gated(&client, "ApproverRemove", body).await?;
             println!("removed approver {key_id}");
             Ok(0)
         }
     }
+}
+
+async fn cmd_pending() -> Result<i32> {
+    let (client, _guard) = client().await?;
+    let resp = client.call("ApprovalList", json!({})).await?;
+    let items = resp
+        .get("approvals")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if items.is_empty() {
+        println!("no pending approval requests");
+        return Ok(0);
+    }
+    for item in items {
+        let encoded = item.get("encoded").and_then(|v| v.as_str()).unwrap_or("");
+        let challenge = bsv_core::signer::decode_challenge(encoded)?;
+        print!("{}", bsv_core::signer::describe(&challenge));
+        println!("  bsv-approver sign {encoded}\n");
+    }
+    println!("Then submit the signature with `bsv approve <signature>`.");
+    Ok(0)
 }
 
 async fn cmd_approve(challenge_id: &str, key_id: &str, signature: &str) -> Result<i32> {
@@ -1115,25 +1280,33 @@ fn export_passphrase() -> Result<zeroize::Zeroizing<String>> {
     Ok(zeroize::Zeroizing::new(value))
 }
 
-fn cmd_audit_verify_bundle(path: &str, pubkey: &str) -> Result<i32> {
-    let raw = std::fs::read_to_string(path)?;
-    let bundle: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|error| BsvError::msg(error.to_string()))?;
-    let pubkey_hex = std::fs::read_to_string(pubkey).unwrap_or_else(|_| pubkey.to_string());
-    let verifying = bsv_core::license::parse_pubkey_hex(pubkey_hex.trim())?;
-    bsv_core::audit::verify_exported_bundle(&bundle, &verifying)?;
-    let rows = bundle
-        .get("bundle")
-        .and_then(|v| v.get("rows"))
-        .and_then(|v| v.as_array())
-        .map(|v| v.len())
-        .unwrap_or(0);
-    let tip = bundle
-        .get("bundle")
-        .and_then(|v| v.get("tip"))
+async fn audit_pubkey() -> Result<String> {
+    let (client, _guard) = client().await?;
+    let resp = client.call("AuditPubkey", json!({})).await?;
+    resp.get("pubkey")
         .and_then(|v| v.as_str())
-        .unwrap_or("-");
-    println!("audit bundle ok rows={rows} tip={tip}");
+        .map(str::to_string)
+        .ok_or_else(|| BsvError::msg("daemon did not return an audit key"))
+}
+
+async fn cmd_audit_verify_bundle(path: &str, pubkey: Option<&str>) -> Result<i32> {
+    // The key embedded in a bundle proves nothing, so trust comes from the
+    // caller or from the local daemon.
+    let pubkey_hex = match pubkey {
+        Some(key) if Path::new(key).is_file() => std::fs::read_to_string(key)?,
+        Some(key) => key.to_string(),
+        None => audit_pubkey().await.map_err(|error| {
+            BsvError::msg(format!(
+                "cannot read this vault's audit key ({error}); pass --pubkey HEX"
+            ))
+        })?,
+    };
+    let verifying = bsv_core::license::parse_pubkey_hex(pubkey_hex.trim())?;
+    let done = audit_export::verify_path(Path::new(path), &verifying)?;
+    println!(
+        "audit bundle ok rows={} segments={} format=v{} tip={}",
+        done.rows, done.segments, done.version, done.chain_tail
+    );
     Ok(0)
 }
 
@@ -1144,20 +1317,21 @@ async fn cmd_policy(command: PolicyCmd) -> Result<i32> {
             let (seed, pubkey) = bsv_core::policy::generate_org_keypair();
             let key_path = std::path::Path::new(&out_dir).join("org.ed25519");
             let pub_path = std::path::Path::new(&out_dir).join("org-pubkey");
-            std::fs::write(&key_path, hex_encode(seed.as_slice()))?;
-            std::fs::write(&pub_path, hex_encode(&pubkey))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
-                std::fs::set_permissions(&pub_path, std::fs::Permissions::from_mode(0o644))?;
+            if key_path.exists() {
+                return Err(BsvError::msg(format!(
+                    "{} already exists; refusing to overwrite it",
+                    key_path.display()
+                )));
             }
+            let seed_hex = zeroize::Zeroizing::new(hex_encode(seed.as_slice()));
+            write_private(&key_path, seed_hex.as_bytes())?;
+            std::fs::write(&pub_path, hex_encode(&pubkey))?;
             println!("wrote org keypair to {out_dir}");
             Ok(0)
         }
         PolicyCmd::Sign { input, key, out } => {
             let raw = std::fs::read_to_string(&input)?;
-            let policy = bsv_core::policy::parse_policy_input(&raw)?;
+            let policy = bsv_core::policy::parse_policy_for_signing(&raw)?;
             let seed_hex = zeroize::Zeroizing::new(std::fs::read_to_string(&key)?);
             let seed = bsv_core::license::parse_seed_hex(seed_hex.trim())?;
             let signed = bsv_core::policy::sign_policy(policy, &seed)?;
@@ -1235,15 +1409,15 @@ async fn cmd_enroll(
         let raw = std::fs::read(&siem_path)?;
         let text =
             std::str::from_utf8(&raw).map_err(|_| BsvError::msg("siem.toml is not UTF-8"))?;
-        let cfg = bsv_core::siem::parse_config(text)?;
-        let mode = if cfg.webhook_hmac_secret.is_some() {
-            0o640
+        bsv_core::siem::parse_config(text)?;
+        // Webhook URLs and HMAC keys are secrets that developers must not read.
+        let dest = etc.join("siem.toml");
+        if bsv_core::paths::packaged() {
+            atomic_install_with(&dest, &raw, |file| {
+                Ok(bsv_core::paths::restrict_to_daemon(file)?)
+            })?;
         } else {
-            0o644
-        };
-        atomic_install(&etc.join("siem.toml"), &raw, mode)?;
-        if mode == 0o640 && bsv_core::paths::packaged() {
-            let _ = bsv_core::paths::chown_root_system_group(&etc.join("siem.toml"));
+            atomic_install(&dest, &raw, 0o600)?;
         }
     }
     client.call("ConfigReload", json!({})).await?;
@@ -1252,20 +1426,44 @@ async fn cmd_enroll(
 }
 
 fn atomic_install(dest: &std::path::Path, bytes: &[u8], mode: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    atomic_install_with(dest, bytes, |file| {
+        Ok(file.set_permissions(std::fs::Permissions::from_mode(mode))?)
+    })
+}
+
+fn atomic_install_with(
+    dest: &std::path::Path,
+    bytes: &[u8],
+    protect: impl FnOnce(&std::fs::File) -> Result<()>,
+) -> Result<()> {
     let tmp = dest.with_file_name(format!(
         "{}.tmp",
         dest.file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("install")
     ));
-    std::fs::write(&tmp, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    match std::fs::remove_file(&tmp) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+        _ => {}
     }
-    std::fs::rename(&tmp, dest)?;
-    Ok(())
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let written = (|| -> Result<()> {
+        file.write_all(bytes)?;
+        protect(&file)?;
+        file.sync_all()?;
+        Ok(std::fs::rename(&tmp, dest)?)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 async fn warn_if_license_expired(client: &Client) -> Result<()> {
@@ -1290,18 +1488,18 @@ async fn cmd_vault(command: VaultCmd) -> Result<i32> {
         VaultCmd::Export { out } => {
             warn_if_license_expired(&client).await?;
             let export_pass = export_passphrase()?;
-            let backup = client
-                .call(
-                    "VaultExport",
-                    json!({
-                        "vault_passphrase": passphrase.as_str(),
-                        "export_passphrase": export_pass.as_str()
-                    }),
-                )
-                .await?;
+            let backup = call_gated(
+                &client,
+                "VaultExport",
+                json!({
+                    "vault_passphrase": passphrase.as_str(),
+                    "export_passphrase": export_pass.as_str()
+                }),
+            )
+            .await?;
             let bytes = serde_json::to_vec_pretty(&backup)
                 .map_err(|error| BsvError::msg(error.to_string()))?;
-            std::fs::write(&out, bytes)?;
+            write_private(Path::new(&out), &bytes)?;
             println!("wrote encrypted vault backup to {out}");
             Ok(0)
         }
@@ -1310,17 +1508,17 @@ async fn cmd_vault(command: VaultCmd) -> Result<i32> {
             let raw = std::fs::read_to_string(&input)?;
             let backup: serde_json::Value =
                 serde_json::from_str(&raw).map_err(|error| BsvError::msg(error.to_string()))?;
-            client
-                .call(
-                    "VaultRestore",
-                    json!({
-                        "vault_passphrase": passphrase.as_str(),
-                        "export_passphrase": export_pass.as_str(),
-                        "overwrite": overwrite,
-                        "backup": backup
-                    }),
-                )
-                .await?;
+            call_gated(
+                &client,
+                "VaultRestore",
+                json!({
+                    "vault_passphrase": passphrase.as_str(),
+                    "export_passphrase": export_pass.as_str(),
+                    "overwrite": overwrite,
+                    "backup": backup
+                }),
+            )
+            .await?;
             println!("restored vault backup from {input}");
             Ok(0)
         }

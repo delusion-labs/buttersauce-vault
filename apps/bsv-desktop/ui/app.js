@@ -19,17 +19,45 @@ const previewProfiles = {
   org_constraints: { allowed_hosts: ["api.github.com"], denied_hosts: [], denied_path_prefixes: ["/user/keys"], allowed_ssh_hosts: ["git.example.org"], denied_ssh_hosts: [] }
 };
 const previewRows = [
-  { seq: 128, ts: previewTime - 5400, kind: "tripwire", profile: "github", host: "[redacted]", method: "POST", path: "[redacted]", reason: "Request blocked" },
-  { seq: 129, ts: previewTime - 2200, kind: "deny", profile: "llm", host: "[redacted]", method: "GET", path: "[redacted]", reason: "Policy restriction" },
-  { seq: 130, ts: previewTime - 720, kind: "inject", profile: "github", host: "[redacted]", method: "GET", path: "[redacted]", reason: "Request allowed" },
-  { seq: 131, ts: previewTime - 120, kind: "scrub", profile: "pkg", host: "[redacted]", method: "POST", path: "[redacted]", reason: "Response scrubbed" }
+  { seq: 127, ts: previewTime - 5500, kind: "session_start", profile: "github,llm", host: null, method: null, path: null, reason: null },
+  { seq: 128, ts: previewTime - 5400, kind: "tripwire", profile: "github", host: "[redacted]", method: "POST", path: "[redacted]", reason: "tripwire" },
+  { seq: 129, ts: previewTime - 2200, kind: "deny", profile: "llm", host: "api.openai.com", method: "GET", path: "/v1/files", reason: "credential-path" },
+  { seq: 130, ts: previewTime - 720, kind: "inject", profile: "github", host: "api.github.com", method: "GET", path: "/repos/*/*/pulls", reason: null },
+  { seq: 131, ts: previewTime - 120, kind: "deny", profile: "github", host: "api.github.com", method: "POST", path: "/repos/*/*/issues", reason: "reflected-secret" }
 ];
 const previewMetadata = [
-  { name: "github-work", name_redacted: false, kind: "github", scopes: ["api.github.com"], fingerprint: null },
+  { name: "github-work", name_redacted: false, kind: "github", scopes: ["api.github.com", "github.com", "uploads.github.com"], fingerprint: null },
   { name: "openai-project", name_redacted: false, kind: "openai", scopes: ["api.openai.com"], fingerprint: null },
-  { name: "package-registry", name_redacted: false, kind: "generic", scopes: ["registry.npmjs.org"], fingerprint: null },
+  { name: "anthropic-team", name_redacted: false, kind: "anthropic", scopes: ["api.anthropic.com"], fingerprint: null },
   { name: "example-ssh-key", name_redacted: false, kind: "ssh", scopes: ["git.example.org"], fingerprint: "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG" }
 ];
+const previewHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const previewChallenge = {
+  challenge_id: "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+  vault_id: "0123456789abcdef0123456789abcdef",
+  action: "run_session",
+  host: "api.github.com",
+  repo: "my-org/allowed-repo",
+  branch: "",
+  method: "",
+  path_or_ref: 'profile=github cmd=gh github_app=allowed-repo-app permissions=contents=read timeout=600s argv=["gh","pr","list"]',
+  payload_sha256: previewHex,
+  session_id: null,
+  requester_uid: 1000,
+  issued_at: previewTime,
+  expires_at: previewTime + 45
+};
+previewChallenge.sign_command = `bsv-approver sign bsvc1.${btoa(JSON.stringify({
+  vault_id: previewChallenge.vault_id,
+  challenge_nonce: previewChallenge.challenge_id,
+  requester_uid: previewChallenge.requester_uid,
+  scope: {
+    action: previewChallenge.action, host: previewChallenge.host, repo: previewChallenge.repo,
+    branch: "", method: "", path_or_ref: previewChallenge.path_or_ref, payload_sha256: previewHex
+  },
+  issued_at: previewChallenge.issued_at,
+  expires_at: previewChallenge.expires_at
+}))}`;
 
 async function previewInvoke(command) {
   switch (command) {
@@ -37,28 +65,18 @@ async function previewInvoke(command) {
     case "profiles": return previewProfiles;
     case "ledger": return previewRows;
     case "list_metadata": return previewMetadata;
+    case "audit_pubkey": return previewHex;
+    case "pending_approval": return null;
     case "approvals": return [{
       id: "example",
-      challenge_id: "a1b2c3d4e5f60718293a4b5c6d7e8f90",
-      challenge_nonce: "a1b2c3d4e5f60718293a4b5c6d7e8f90",
-      vault_id: "0123456789abcdef0123456789abcdef",
-      action: "run_session",
       profile: "github",
       argv0: "gh",
       github_app: "allowed-repo-app",
       secret: null,
       ssh_key: null,
-      host: "api.github.com",
-      repo: "my-org/allowed-repo",
-      branch: "",
-      method: "",
-      path_or_ref: "profile=github cmd=gh github_app=allowed-repo-app",
-      payload_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-      requester_uid: 1000,
       requester_pid: 1234,
-      issued_at: previewTime,
-      expires_at: previewTime + 45,
-      remaining_ms: 45000
+      remaining_ms: 45000,
+      challenge: previewChallenge
     }];
     default: throw new Error("This action is unavailable in Preview Mode.");
   }
@@ -88,9 +106,13 @@ let drillRunning = false;
 let latestMetadata = [];
 let selectedSecret = null;
 let secretFilter = "all";
-let pendingBackupChallengeText = "";
-let pendingDeleteChallengeText = "";
 let lastDrawerTrigger = null;
+let gatedApproval = null;
+let gatedBusy = false;
+let gatedGeneration = 0;
+let auditKey = null;
+let auditKeyRetryAt = 0;
+let exportingAudit = false;
 const approvalElements = new Map();
 
 function node(tag, text, className) {
@@ -144,6 +166,8 @@ function showView(view) {
   if (!Object.hasOwn(viewInfo, view)) return;
   closeDrawer(false);
   clearBackupForm();
+  clearRestoreForm();
+  element("gated-result").textContent = "";
   document.querySelectorAll(".view").forEach((section) => { section.hidden = section.id !== view; });
   document.querySelectorAll(".nav-item").forEach((button) => {
     const active = button.dataset.view === view;
@@ -156,22 +180,31 @@ function showView(view) {
 
 function setAvailability() {
   const unavailable = preview || !connected;
-  document.querySelectorAll("#quick-lock, #verify, #export-audit, #show-backup, #export-backup input, #export-backup button").forEach((control) => {
-    if (control.id === "cancel-backup") return;
+  const gateClosed = unavailable || gatedBusy || gatedApproval !== null;
+  document.querySelectorAll("#quick-lock, #verify, #show-backup, #show-restore").forEach((control) => {
     control.disabled = unavailable;
   });
+  document.querySelectorAll("#export-backup input, #export-backup button, #restore-backup input, #restore-backup button").forEach((control) => {
+    if (control.id === "cancel-backup" || control.id === "cancel-restore") return;
+    control.disabled = gateClosed;
+  });
+  element("gated-signature").disabled = unavailable || gatedBusy;
+  element("submit-gated-approval").disabled = unavailable || gatedBusy;
+  element("cancel-gated-approval").disabled = gatedBusy;
+  element("export-audit").disabled = unavailable || exportingAudit;
+  element("copy-audit-pubkey").disabled = !auditKey;
   element("drill").disabled = unavailable || drillRunning;
   document.querySelectorAll("#quick-unlock, #unlock input, #unlock button").forEach((control) => {
     control.disabled = unavailable || !currentState?.initialized;
   });
   element("open-import").disabled = unavailable || !currentState?.unlocked;
   document.querySelectorAll("#import input, #import select, #import button").forEach((control) => {
-    control.disabled = unavailable || !currentState?.unlocked;
+    control.disabled = gateClosed || !currentState?.unlocked;
   });
   element("delete-secret").disabled = unavailable || !selectedSecret || selectedSecret.name_redacted;
   document.querySelectorAll("#delete-secret-form input, #delete-secret-form button").forEach((control) => {
     if (control.id === "cancel-delete") return;
-    control.disabled = unavailable || !selectedSecret || selectedSecret.name_redacted;
+    control.disabled = gateClosed || !selectedSecret || selectedSecret.name_redacted;
   });
   element("copy-command").disabled = !selectedSecret || selectedSecret.name_redacted;
   document.querySelectorAll("[data-daemon-action]").forEach((control) => {
@@ -184,6 +217,9 @@ function setAvailability() {
 
 function setUnavailable() {
   connected = false;
+  auditKey = null;
+  auditKeyRetryAt = 0;
+  element("audit-pubkey").textContent = "—";
   setStatePill("Unavailable", "critical");
   element("connection-dot").className = "status-dot critical";
   element("connection-label").textContent = "Daemon not connected";
@@ -256,8 +292,6 @@ function renderStatus(state, metadata) {
     siemDetail.className = "health-detail";
     siemDetail.hidden = true;
   }
-  element("backup-approval-block").hidden = !(state.approvers_enrolled > 0);
-  element("delete-approval-block").hidden = !(state.approvers_enrolled > 0);
   setAvailability();
 }
 
@@ -266,12 +300,6 @@ function clearDeleteForm() {
   if (!form) return;
   form.hidden = true;
   element("delete-vault-passphrase").value = "";
-  element("delete-signature").value = "";
-  element("delete-challenge-id").value = "";
-  element("copy-delete-challenge").hidden = true;
-  element("delete-approval-status").textContent = "Request a delete challenge, sign with your paired Ed25519 key, then paste the signature.";
-  element("delete-approval-status").className = "approval-status";
-  pendingDeleteChallengeText = "";
 }
 
 function closeDrawer(restoreFocus = true) {
@@ -279,6 +307,7 @@ function closeDrawer(restoreFocus = true) {
   element("drawer").hidden = true;
   element("passphrase").value = "";
   element("import-value").value = "";
+  element("import-vault-passphrase").value = "";
   clearDeleteForm();
   selectedSecret = null;
   element("quick-unlock").hidden = !currentState || currentState.unlocked;
@@ -295,7 +324,10 @@ function closeDrawer(restoreFocus = true) {
 function openDrawer(panel, title, trigger, focusTarget) {
   if (trigger) lastDrawerTrigger = trigger;
   if (panel !== "unlock") element("passphrase").value = "";
-  if (panel !== "import") element("import-value").value = "";
+  if (panel !== "import") {
+    element("import-value").value = "";
+    element("import-vault-passphrase").value = "";
+  }
   if (panel !== "inspector") {
     clearDeleteForm();
     document.querySelectorAll(".secret-row").forEach((row) => {
@@ -318,6 +350,11 @@ function openDrawer(panel, title, trigger, focusTarget) {
   }
 }
 
+function scopeText(item) {
+  if (item.scopes.length) return item.scopes.join(", ");
+  return item.kind === "ssh" ? "Profile defaults" : "No bound hosts";
+}
+
 function inspectSecret(item, row, trigger) {
   selectedSecret = item;
   clearDeleteForm();
@@ -327,7 +364,7 @@ function inspectSecret(item, row, trigger) {
   });
   element("inspector-name").textContent = item.name;
   element("inspector-kind").textContent = item.kind;
-  element("inspector-scope").textContent = item.scopes.length ? item.scopes.join(", ") : "Profile defaults";
+  element("inspector-scope").textContent = scopeText(item);
   const hasFp = Boolean(item.fingerprint);
   element("inspector-fp-label").hidden = !hasFp;
   element("inspector-fp").hidden = !hasFp;
@@ -355,7 +392,7 @@ function renderSecrets(state, metadata) {
   });
   element("secrets-empty").hidden = state.unlocked && matches.length > 0;
   element("secrets-empty").textContent = !state.initialized
-    ? "Vault is not initialized yet. Run `bsv init` in a terminal to create your encrypted vault, then unlock here."
+    ? "Vault is not initialized yet. Run `bsv init` in a terminal to create your encrypted vault with a passphrase of at least 12 characters, then unlock here."
     : !state.unlocked
       ? "Vault is locked. Click Unlock vault above to inspect secret metadata, run a drill, or export a backup."
       : metadata.length
@@ -374,10 +411,10 @@ function renderSecrets(state, metadata) {
     const kind = node("td", item.kind);
     const scopeTd = node("td");
     const scopeWrap = node("div", null, "secret-scope-cell");
-    const scopeText = [item.scopes.join(", ") || "Profile defaults", item.fingerprint].filter(Boolean).join(" · ");
+    const summary = [scopeText(item), item.fingerprint].filter(Boolean).join(" · ");
     const chevron = node("span", "›", "row-chevron");
     chevron.setAttribute("aria-hidden", "true");
-    scopeWrap.append(node("span", scopeText, "secret-scope mono"), chevron);
+    scopeWrap.append(node("span", summary, "secret-scope mono"), chevron);
     scopeTd.append(scopeWrap);
     row.addEventListener("click", () => inspectSecret(item, row, name));
     row.append(nameCell, kind, scopeTd);
@@ -449,7 +486,7 @@ function renderProfiles(profiles) {
     ["denied_ssh_hosts", "Denied SSH hosts"]
   ];
   for (const [key, label] of labels) {
-    const vals = profiles.org_constraints[key];
+    const vals = profiles.org_constraints[key] || [];
     const line = node("div", null, "policy-detail-row");
     line.append(
       node("span", label, "profile-rule-label"),
@@ -459,12 +496,42 @@ function renderProfiles(profiles) {
   }
 }
 
+const warningKinds = new Set(["deny", "peer_denied", "policy_violation", "org_policy_rejected", "approval_deny"]);
+const eventLabels = {
+  tripwire: "Tripwire", deny: "Denied", inject: "Injected", init: "Vault created",
+  import: "Imported", remove: "Deleted", unlock: "Unlocked", lock: "Locked",
+  backup: "Backup exported", restore: "Backup restored", license: "License installed",
+  peer_denied: "Peer denied", policy_violation: "Policy violation",
+  org_policy_applied: "Org policy applied", org_policy_rejected: "Org policy rejected",
+  ssh_connect: "SSH connect", ssh_identities: "SSH identities", ssh_sign: "SSH sign", ssh_bind: "SSH bind",
+  approver_pair: "Approver paired", approver_remove: "Approver removed",
+  approval_allow: "Approval allowed", approval_deny: "Approval denied",
+  session_start: "Session started", session_end: "Session ended", legacy: "Legacy event"
+};
+
 function eventTone(kind) {
-  return kind === "tripwire" ? "critical" : kind === "deny" ? "warning" : "main";
+  return kind === "tripwire" ? "critical" : warningKinds.has(kind) ? "warning" : "main";
 }
 
 function eventLabel(kind) {
-  return ({ tripwire: "Tripwire", deny: "Denied", inject: "Injected", scrub: "Scrubbed" })[kind] || kind;
+  return Object.hasOwn(eventLabels, kind) ? eventLabels[kind] : kind;
+}
+
+function eventDetail(row) {
+  if (row.reason) return row.reason;
+  return row.kind === "legacy" ? "Details withheld" : `Event #${row.seq}`;
+}
+
+function addFilterOptions(rows) {
+  const filter = element("filter");
+  const known = new Set(Array.from(filter.options || [], (option) => option.value));
+  for (const row of rows) {
+    if (known.has(row.kind)) continue;
+    known.add(row.kind);
+    const option = node("option", eventLabel(row.kind));
+    option.value = row.kind;
+    filter.append(option);
+  }
 }
 
 function activityItem(row) {
@@ -474,12 +541,13 @@ function activityItem(row) {
   marker.append(element(row.kind === "tripwire" ? "tripwire-icon" : "deny-icon").content.firstElementChild.cloneNode(true));
   const copy = node("div", null, "activity-copy");
   copy.append(node("div", `${eventLabel(row.kind)}${row.profile ? ` · ${row.profile}` : ""}`, "activity-title"));
-  copy.append(node("div", [formatDestination(row), row.reason || `Event #${row.seq}`].filter((v) => v && v !== "—").join(" · "), "activity-detail"));
+  copy.append(node("div", [formatDestination(row), eventDetail(row)].filter((v) => v && v !== "—").join(" · "), "activity-detail"));
   item.append(marker, copy, node("time", date(row.ts), "activity-time"));
   return item;
 }
 
 function showRows() {
+  addFilterOptions(latestRows);
   const filter = element("filter").value;
   const rows = element("rows");
   const alerts = element("alert-rows");
@@ -487,8 +555,8 @@ function showRows() {
   alerts.replaceChildren();
   const descending = latestRows.slice().reverse();
   const matching = descending.filter((row) => !filter || row.kind === filter);
-  const securityEvents = descending.filter((row) => row.kind === "tripwire" || row.kind === "deny");
-  element("ledger-summary").textContent = `${plural(matching.length, "event")} · Hosts and paths are redacted`;
+  const securityEvents = descending.filter((row) => row.kind === "tripwire" || warningKinds.has(row.kind));
+  element("ledger-summary").textContent = `${plural(matching.length, "event")} · Unknown hosts and paths redacted`;
   for (const row of matching) {
     const tr = node("tr");
     const event = node("td", null, "ledger-event");
@@ -498,7 +566,7 @@ function showRows() {
       event,
       node("td", row.profile || "—", "ledger-profile"),
       node("td", formatDestination(row), "ledger-destination mono"),
-      node("td", row.reason || `Event #${row.seq}`, "ledger-detail")
+      node("td", eventDetail(row), "ledger-detail")
     );
     rows.append(tr);
   }
@@ -507,55 +575,380 @@ function showRows() {
   element("alerts-empty").hidden = securityEvents.length > 0;
 }
 
-function buildCanonicalChallengeJson(approval, keyId) {
-  return JSON.stringify({
-    action: approval.action || "run_session",
-    branch: approval.branch || "",
-    challenge_nonce: approval.challenge_nonce || approval.challenge_id || "",
-    expires_at: approval.expires_at || 0,
-    host: approval.host || "",
-    issued_at: approval.issued_at || 0,
-    key_id: (keyId || "").trim(),
-    method: approval.method || "",
-    path_or_ref: approval.path_or_ref || approval.profile || "",
-    payload_sha256: approval.payload_sha256 || "",
-    repo: approval.repo || "",
-    requester_uid: approval.requester_uid || 0,
-    vault_id: approval.vault_id || "",
-    version: 1
-  });
+const actionMeanings = {
+  run_session: "Starts a session that can use the listed credentials.",
+  import: "Adds or replaces the listed credentials.",
+  import_ssh: "Adds or replaces an SSH key.",
+  import_github_app: "Adds or replaces a GitHub App.",
+  rm: "Permanently deletes a credential.",
+  vault_export: "Exports an encrypted backup of every credential.",
+  vault_restore: "Restores credentials from a backup.",
+  approver_pair: "Trusts another approver key.",
+  approver_remove: "Removes an approver key."
+};
+const actionTitles = {
+  import: "Import secret", rm: "Delete secret", vault_export: "Export backup", vault_restore: "Restore backup"
+};
+const signaturePattern = /^bsvs1\.([0-9a-fA-F]{1,128})\.[0-9a-fA-F]{1,128}\.[0-9a-fA-F]{128}$/;
+
+// Same escaping as bsv-approver, so control and bidi characters cannot disguise a field.
+function printable(value) {
+  return String(value ?? "").replace(
+    /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g,
+    (c) => `\\u{${c.codePointAt(0).toString(16)}}`
+  );
 }
 
-function sendSignedApproval(approvalId, approved, keyField, sigField, onStatus) {
-  if (!approved) {
-    return run(() => invoke("decide_approval", { id: approvalId, approved: false, keyId: null, signature: null }))
-      .then((ok) => { if (onStatus) onStatus(ok ? "Rejected" : "Failed", "rejected"); return ok; });
+function actionMeaning(action) {
+  return Object.hasOwn(actionMeanings, action) ? actionMeanings[action] : "Unrecognized action. Do not approve it.";
+}
+
+function signedApprovalFields(challenge) {
+  const fields = [
+    ["Action", challenge.action],
+    ["Host", challenge.host],
+    ["Repository", challenge.repo],
+    ["Branch", challenge.branch],
+    ["Method", challenge.method],
+    ["Path or ref", challenge.path_or_ref],
+    ["Payload SHA-256", challenge.payload_sha256],
+    ["Requester UID", challenge.requester_uid],
+    ["Expires", `${date(challenge.expires_at)} (${challenge.expires_at})`],
+    ["Issued", `${date(challenge.issued_at)} (${challenge.issued_at})`],
+    ["Vault ID", challenge.vault_id],
+    ["Challenge nonce", challenge.challenge_id]
+  ];
+  if (challenge.session_id != null) fields.splice(7, 0, ["Session ID", challenge.session_id]);
+  return fields.map(([label, value]) => [label, printable(value)]);
+}
+
+function fillApprovalFields(container, challenge) {
+  container.replaceChildren();
+  for (const [label, value] of signedApprovalFields(challenge)) {
+    container.append(node("dt", label), value ? node("dd", value) : node("dd", "Not set", "is-empty"));
   }
-  const keyId = keyField.value.trim();
+}
+
+function signatureProblem(signed, challengeId) {
+  const match = signaturePattern.exec(signed);
+  if (!match) return "Paste the full bsvs1.<challenge_id>.<key_id>.<signature> line printed by bsv-approver.";
+  if (challengeId && match[1] !== challengeId) return "That signature is for a different approval request.";
+  return null;
+}
+
+function copyText(text, onCopied) {
+  return Promise.resolve().then(() => navigator.clipboard.writeText(text)).then(onCopied, setError);
+}
+
+function countdown(remainingMs) {
+  const seconds = Math.ceil(remainingMs / 1000);
+  if (preview) return `${seconds}s remaining (preview)`;
+  return seconds > 0 ? `${seconds}s remaining` : "Expired";
+}
+
+// Accepts a bsvs1 string in `sigField`, or a raw hex signature there with `keyField` filled in.
+function sendSignedApproval(approvalId, approved, keyField, sigField, onStatus, challengeId) {
+  const report = (text, tone) => { if (onStatus) onStatus(text, tone); };
+  if (!approved) {
+    return run(() => invoke("decide_approval", { id: approvalId, approved: false, signed: null, keyId: null, signature: null }))
+      .then((ok) => { report(ok ? "Denied" : "Failed", "rejected"); return ok; });
+  }
   let signature = sigField.value.trim();
+  const keyId = keyField ? keyField.value.trim() : "";
   sigField.value = "";
-  if (!keyId || !signature) {
-    setError("Enter both paired-device key ID and Ed25519 signature hex (same-user auto-approval is disabled).");
-    if (onStatus) onStatus("Awaiting paired device signature", "");
+  const encoded = signature.startsWith("bsvs1.") || !keyId;
+  let problem = null;
+  if (!signature) {
+    problem = "An Ed25519 signature from bsv-approver is required (same-user approval is disabled).";
+  } else if (encoded) {
+    problem = signatureProblem(signature, challengeId);
+  } else if (!/^[0-9a-fA-F]{128}$/.test(signature)) {
+    problem = "A raw Ed25519 signature is 128 hex characters.";
+  }
+  if (problem) {
+    setError(problem);
+    report(problem, "rejected");
     return Promise.resolve(false);
   }
   let request;
   try {
-    request = invoke("decide_approval", { id: approvalId, approved: true, keyId, signature });
+    request = invoke("decide_approval", encoded
+      ? { id: approvalId, approved: true, signed: signature, keyId: null, signature: null }
+      : { id: approvalId, approved: true, signed: null, keyId, signature });
   } catch (failure) {
     setError(failure);
-    if (onStatus) onStatus("Rejected", "rejected");
+    report("Rejected", "rejected");
     return Promise.resolve(false);
   } finally {
     signature = "";
   }
+  report("Verifying…", "");
   return run(async () => {
     await request;
-    if (onStatus) onStatus("Verified", "verified");
+    report("Verified", "verified");
   }).then((ok) => {
-    if (!ok && onStatus) onStatus("Rejected", "rejected");
+    if (!ok) report("Rejected", "rejected");
     return ok;
   });
+}
+
+function setGatedStatus(text, tone) {
+  const status = element("gated-approval-status");
+  status.textContent = text;
+  status.className = `approval-status ${tone || ""}`.trim();
+}
+
+function hideGatedApproval() {
+  gatedApproval = null;
+  gatedGeneration += 1;
+  element("gated-approval").hidden = true;
+  element("gated-signature").value = "";
+  element("gated-sign-command").textContent = "";
+  element("gated-approval-fields").replaceChildren();
+  setGatedStatus("");
+  setAvailability();
+}
+
+function showGatedApproval(outcome) {
+  const challenge = outcome.challenge;
+  gatedApproval = { challenge, deadline: Date.now() + outcome.remaining_ms };
+  gatedGeneration += 1;
+  const title = element("gated-approval-title");
+  title.textContent = `Approval required: ${actionTitles[challenge.action] || printable(challenge.action)}`;
+  element("gated-approval-meaning").textContent = actionMeaning(challenge.action);
+  fillApprovalFields(element("gated-approval-fields"), challenge);
+  element("gated-sign-command").textContent = challenge.sign_command;
+  element("gated-approval-timer").textContent = countdown(outcome.remaining_ms);
+  element("gated-signature").value = "";
+  setGatedStatus("");
+  element("gated-approval").hidden = false;
+  setAvailability();
+  title.focus();
+}
+
+function finishGated(outcome) {
+  if (outcome.action === "import") {
+    element("import-name").value = "";
+    if (!element("import-panel").hidden) closeDrawer(true);
+    element("gated-result").textContent = "Secret imported.";
+  } else if (outcome.action === "rm") {
+    if (!element("inspector-panel").hidden) closeDrawer(true);
+    element("gated-result").textContent = "Secret deleted.";
+  } else if (outcome.action === "vault_export") {
+    clearBackupForm();
+    element("gated-result").textContent = `Backup saved: ${outcome.path}`;
+  } else if (outcome.action === "vault_restore") {
+    clearRestoreForm();
+    element("gated-result").textContent = "Backup restored.";
+  }
+}
+
+function explainGatedError(command, failure) {
+  const message = String(failure);
+  if (command === "restore_backup" && message.startsWith("EXISTS:")) {
+    return `${message} (tick "Overwrite existing secrets" in the restore form)`;
+  }
+  if (command === "import_secret" && message.includes("A passphrase is required")) {
+    showImportOverwrite(true);
+    return `${message} (enter your vault passphrase to replace an existing secret)`;
+  }
+  return message;
+}
+
+function settleGated(request, command) {
+  gatedBusy = true;
+  gatedGeneration += 1;
+  setAvailability();
+  return run(async () => {
+    let outcome;
+    try {
+      outcome = await request;
+    } catch (failure) {
+      if (command === "complete_pending_approval") setGatedStatus(String(failure), "rejected");
+      throw explainGatedError(command, failure);
+    } finally {
+      gatedBusy = false;
+      gatedGeneration += 1;
+      setAvailability();
+    }
+    if (outcome?.status === "approval_required") {
+      if (!element("drawer").hidden) closeDrawer(false);
+      showGatedApproval(outcome);
+    } else if (outcome?.status === "done") {
+      hideGatedApproval();
+      finishGated(outcome);
+    } else {
+      hideGatedApproval();
+      throw outcome?.status === "failed" ? outcome.message : "Unexpected response from the desktop process";
+    }
+  });
+}
+
+// Hands secrets to Rust synchronously. `secrets` maps argument names to inputs.
+function sendGated(command, args, secrets) {
+  const payload = { ...args };
+  for (const [key, field] of Object.entries(secrets)) {
+    payload[key] = field.value;
+    field.value = "";
+  }
+  element("gated-result").textContent = "";
+  let request;
+  try {
+    request = invoke(command, payload);
+  } catch (failure) {
+    request = Promise.reject(failure);
+  }
+  return settleGated(request, command);
+}
+
+function submitGatedApproval() {
+  if (!gatedApproval || gatedBusy) return Promise.resolve(false);
+  const field = element("gated-signature");
+  const signed = field.value.trim();
+  field.value = "";
+  const challengeId = gatedApproval.challenge.challenge_id;
+  const problem = signatureProblem(signed, challengeId);
+  if (problem) {
+    setGatedStatus(problem, "rejected");
+    return Promise.resolve(false);
+  }
+  setGatedStatus("Verifying…");
+  return settleGated(invoke("complete_pending_approval", { challengeId, signed }), "complete_pending_approval");
+}
+
+async function cancelGatedApproval(message) {
+  if (!gatedApproval) return;
+  hideGatedApproval();
+  if (message) setError(message);
+  await Promise.resolve().then(() => invoke("cancel_pending_approval")).catch(setError);
+}
+
+function copyGatedCommand() {
+  if (!gatedApproval) return Promise.resolve();
+  return copyText(gatedApproval.challenge.sign_command, () => setGatedStatus("Command copied.", "verified"));
+}
+
+// Keeps the panel in step with Rust, which owns the held request.
+async function syncGatedApproval(state) {
+  if (gatedBusy) return;
+  if (gatedApproval) {
+    const remaining = gatedApproval.deadline - Date.now();
+    element("gated-approval-timer").textContent = countdown(remaining);
+    if (!state.unlocked) return cancelGatedApproval("The vault was locked, so the pending approval was cancelled.");
+    if (remaining <= 0) return cancelGatedApproval("This approval request expired. Start the action again.");
+  }
+  const generation = gatedGeneration;
+  const held = await invoke("pending_approval");
+  if (generation !== gatedGeneration || gatedBusy) return;
+  if (held?.status === "approval_required") {
+    if (gatedApproval?.challenge.challenge_id !== held.challenge.challenge_id) showGatedApproval(held);
+  } else if (gatedApproval) {
+    hideGatedApproval();
+    setError("This approval request expired or was cancelled. Start the action again.");
+  }
+}
+
+function approvalInput(id, label, placeholder) {
+  const wrap = node("div", null, "approval-sign-field");
+  const caption = node("label", label);
+  caption.htmlFor = id;
+  const input = node("input", null, "mono");
+  input.id = id;
+  input.type = "text";
+  input.autocomplete = "off";
+  input.spellcheck = false;
+  input.autocapitalize = "off";
+  input.placeholder = placeholder;
+  input.dataset.approvalInput = "true";
+  wrap.append(caption, input);
+  return { wrap, input };
+}
+
+function buildApproval(approval) {
+  const challenge = approval.challenge;
+  const safeId = String(approval.id).replace(/[^a-zA-Z0-9_-]/g, "_");
+  const row = node("li", null, "approval-item");
+  const head = node("div", null, "approval-head");
+  const timer = node("span", null, "approval-timer");
+  const heading = [challenge ? challenge.action : "Approval request", approval.profile, approval.argv0];
+  head.append(node("span", heading.filter(Boolean).map(printable).join(" · "), "approval-title"), timer);
+  const context = [
+    challenge ? actionMeaning(challenge.action) : "The daemon sent no readable challenge, so this request can only be denied.",
+    `Process ${approval.requester_pid}.`,
+    approval.github_app && `GitHub App: ${printable(approval.github_app)}.`,
+    approval.secret && `Secret: ${printable(approval.secret)}.`,
+    approval.ssh_key && `SSH key: ${printable(approval.ssh_key)}.`,
+    "Denied automatically on expiry."
+  ];
+  row.append(head, node("div", context.filter(Boolean).join(" "), "approval-detail"));
+
+  const statusLabel = node("div", preview ? "Preview mode — daemon approvals are disabled" : "Awaiting paired Ed25519 signature", "approval-status");
+  statusLabel.setAttribute("role", "status");
+  statusLabel.setAttribute("aria-live", "polite");
+  const report = (text, tone) => {
+    statusLabel.textContent = text;
+    statusLabel.className = `approval-status ${tone || ""}`.trim();
+  };
+  const signForm = node("form", null, "approval-sign-form");
+  const actions = node("div", null, "approval-actions");
+  const buttons = [];
+  let updateSubmitState = setAvailability;
+  const decide = async (approved, keyInput, sigInput) => {
+    buttons.forEach((control) => { control.dataset.busy = "true"; });
+    setAvailability();
+    await sendSignedApproval(approval.id, approved, keyInput, sigInput, report, challenge?.challenge_id);
+    buttons.forEach((control) => { delete control.dataset.busy; });
+    updateSubmitState();
+  };
+
+  if (challenge) {
+    const fields = node("dl", null, "approval-fields");
+    fillApprovalFields(fields, challenge);
+    const copyRow = node("div", null, "copy-row");
+    const copyBtn = node("button", "Copy command", "button");
+    copyBtn.type = "button";
+    copyBtn.addEventListener("click", () => {
+      void copyText(challenge.sign_command, () => report("Command copied. Run it on the device that holds your approver key.", "verified"));
+    });
+    copyRow.append(node("code", challenge.sign_command, "copy-text"), copyBtn);
+    row.append(fields, copyRow);
+
+    const signed = approvalInput(`approval-sig-${safeId}`, "Signature from bsv-approver", "bsvs1.<challenge_id>.<key_id>.<signature>");
+    const key = approvalInput(`approval-key-${safeId}`, "Approver key ID", "Key ID");
+    const raw = approvalInput(`approval-raw-${safeId}`, "Raw hex signature", "128 hex characters");
+    const rawRow = node("div", null, "approval-sign-row");
+    rawRow.append(key.wrap, raw.wrap);
+    const rawDetails = node("details", null, "approval-raw");
+    rawDetails.append(node("summary", "Enter a raw key ID and signature instead"), rawRow);
+    signForm.append(signed.wrap, rawDetails);
+
+    const submitBtn = node("button", "Submit signed approval", "button button-primary");
+    submitBtn.type = "submit";
+    submitBtn.dataset.daemonAction = "true";
+    updateSubmitState = () => {
+      const ready = signed.input.value.trim() || (key.input.value.trim() && raw.input.value.trim());
+      submitBtn.dataset.blocked = String(!ready);
+      setAvailability();
+    };
+    for (const { input } of [signed, key, raw]) input.addEventListener("input", updateSubmitState);
+    signForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      if (signed.input.value.trim()) void decide(true, null, signed.input);
+      else void decide(true, key.input, raw.input);
+    });
+    buttons.push(submitBtn);
+  }
+
+  const denyBtn = node("button", "Deny", "button button-danger");
+  denyBtn.type = "button";
+  denyBtn.dataset.daemonAction = "true";
+  denyBtn.addEventListener("click", () => { void decide(false, null, null); });
+  buttons.push(denyBtn);
+  actions.append(...buttons);
+  signForm.append(statusLabel, actions);
+  row.append(signForm);
+  updateSubmitState();
+  return { row, timer, statusLabel };
 }
 
 function renderApprovals(pending) {
@@ -570,139 +963,14 @@ function renderApprovals(pending) {
   for (const approval of pending) {
     let entry = approvalElements.get(approval.id);
     if (!entry) {
-      const safeId = String(approval.id).replace(/[^a-zA-Z0-9_-]/g, "_");
-      const row = node("li", null, "approval-item");
-      const head = node("div", null, "approval-head");
-      const title = node("span", null, "approval-title");
-      const timer = node("span", null, "approval-timer");
-      const detail = node("div", null, "approval-detail");
-      const fields = node("div", null, "approval-fields");
-
-      const signForm = document.createElement("form");
-      signForm.className = "approval-sign-form";
-      const signRow = node("div", null, "approval-sign-row");
-
-      const keyWrap = node("div", null, "approval-sign-field");
-      const keyLabel = document.createElement("label");
-      keyLabel.htmlFor = `approval-key-${safeId}`;
-      keyLabel.textContent = "Paired approver key ID";
-      const keyInput = document.createElement("input");
-      keyInput.id = `approval-key-${safeId}`;
-      keyInput.name = "key_id";
-      keyInput.type = "text";
-      keyInput.className = "mono";
-      keyInput.autocomplete = "off";
-      keyInput.spellcheck = false;
-      keyInput.placeholder = "16-hex key ID";
-      keyInput.dataset.approvalInput = "true";
-      keyWrap.append(keyLabel, keyInput);
-
-      const sigWrap = node("div", null, "approval-sign-field");
-      const sigLabel = document.createElement("label");
-      sigLabel.htmlFor = `approval-sig-${safeId}`;
-      sigLabel.textContent = "Ed25519 signature (128 hex)";
-      const sigInput = document.createElement("input");
-      sigInput.id = `approval-sig-${safeId}`;
-      sigInput.name = "signature";
-      sigInput.type = "text";
-      sigInput.className = "mono";
-      sigInput.autocomplete = "off";
-      sigInput.spellcheck = false;
-      sigInput.autocapitalize = "off";
-      sigInput.placeholder = "Paste 128-hex signature";
-      sigInput.dataset.approvalInput = "true";
-      sigWrap.append(sigLabel, sigInput);
-
-      const statusLabel = node("div", preview ? "Preview mode — daemon approvals are disabled" : "Awaiting paired Ed25519 signature", "approval-status");
-      statusLabel.setAttribute("role", "status");
-      statusLabel.setAttribute("aria-live", "polite");
-      const actions = node("div", null, "approval-actions");
-
-      const copyBtn = node("button", "Copy canonical challenge", "button");
-      copyBtn.type = "button";
-      copyBtn.addEventListener("click", () => {
-        const canonical = buildCanonicalChallengeJson(entry.approval, keyInput.value);
-        const bundle = `bsv-approval-v1\n${canonical}`;
-        void Promise.resolve().then(() => navigator.clipboard.writeText(bundle))
-          .then(() => { statusLabel.textContent = "Canonical challenge copied — sign it with your paired Ed25519 key."; })
-          .catch(setError);
-      });
-
-      const submitBtn = node("button", "Submit signed approval", "button button-primary");
-      submitBtn.type = "submit";
-      submitBtn.dataset.daemonAction = "true";
-      const updateSubmitState = () => {
-        submitBtn.dataset.blocked = String(!keyInput.value.trim() || !sigInput.value.trim());
-        setAvailability();
-      };
-      keyInput.addEventListener("input", updateSubmitState);
-      sigInput.addEventListener("input", updateSubmitState);
-      signForm.addEventListener("submit", async (event) => {
-        event.preventDefault();
-        actions.querySelectorAll("button").forEach((control) => { control.dataset.busy = "true"; });
-        setAvailability();
-        await sendSignedApproval(approval.id, true, keyInput, sigInput, (text, cls) => {
-          statusLabel.textContent = text;
-          statusLabel.className = `approval-status ${cls}`.trim();
-        });
-        actions.querySelectorAll("button").forEach((control) => { delete control.dataset.busy; });
-        updateSubmitState();
-      });
-
-      const denyBtn = node("button", "Deny", "button button-danger");
-      denyBtn.type = "button";
-      denyBtn.dataset.daemonAction = "true";
-      denyBtn.addEventListener("click", async () => {
-        actions.querySelectorAll("button").forEach((control) => { control.dataset.busy = "true"; });
-        setAvailability();
-        await sendSignedApproval(approval.id, false, keyInput, sigInput, (text, cls) => {
-          statusLabel.textContent = text;
-          statusLabel.className = `approval-status ${cls}`.trim();
-        });
-        actions.querySelectorAll("button").forEach((control) => { delete control.dataset.busy; });
-        setAvailability();
-      });
-
-      signRow.append(keyWrap, sigWrap);
-      actions.append(copyBtn, submitBtn, denyBtn);
-      signForm.append(signRow, statusLabel, actions);
-      head.append(title, timer);
-      row.append(head, detail, fields, signForm);
-      entry = { row, title, timer, detail, fields, statusLabel, approval };
+      entry = buildApproval(approval);
       approvalElements.set(approval.id, entry);
-      list.append(row);
-      updateSubmitState();
+      list.append(entry.row);
     }
-    entry.approval = approval;
-    entry.title.textContent = `${approval.action || "run_session"} · ${approval.profile}${approval.argv0 ? ` · ${approval.argv0}` : ""}`;
-    entry.detail.textContent = `Requested by UID ${approval.requester_uid ?? "—"} (PID ${approval.requester_pid}) · expires closed`;
-    const remainingSec = Math.ceil(approval.remaining_ms / 1000);
-    entry.timer.textContent = preview
-      ? `${remainingSec}s remaining (preview)`
-      : remainingSec > 0 ? `${remainingSec}s remaining` : "Expired";
-    if (!preview && remainingSec <= 0) {
+    entry.timer.textContent = countdown(approval.remaining_ms);
+    if (!preview && approval.remaining_ms <= 0) {
       entry.statusLabel.textContent = "Expired";
       entry.statusLabel.className = "approval-status rejected";
-    }
-    entry.fields.replaceChildren();
-    const pairs = [
-      ["Action", approval.action || "run_session"],
-      ["Command", approval.argv0 || "—"],
-      ["Allowed hosts", approval.host || "Profile defaults"],
-      ["Repository", approval.repo || "—"],
-      ["Scope reference", approval.path_or_ref || approval.profile || "—"],
-      ["Requester UID", String(approval.requester_uid ?? "—")],
-      ["Vault ID", approval.vault_id || "—"],
-      ["Challenge nonce", approval.challenge_nonce || approval.challenge_id || "—"],
-      ["Intent SHA-256", approval.payload_sha256 || "—"]
-    ];
-    for (const [label, value] of pairs) {
-      const cell = node("div", null, "approval-field");
-      cell.append(
-        node("span", label, "approval-field-label"),
-        node("span", value, "approval-field-value mono")
-      );
-      entry.fields.append(cell);
     }
   }
   element("pending-empty").hidden = pending.length > 0;
@@ -752,6 +1020,8 @@ async function refresh() {
       showRows();
     }
     renderApprovals(pending);
+    await syncGatedApproval(state);
+    void loadAuditKey();
     setAvailability();
   } catch (failure) {
     refreshFailed = true;
@@ -762,79 +1032,85 @@ async function refresh() {
   }
 }
 
+async function loadAuditKey() {
+  if (auditKey || Date.now() < auditKeyRetryAt) return;
+  auditKeyRetryAt = Date.now() + 10000;
+  const target = element("audit-pubkey");
+  try {
+    auditKey = await invoke("audit_pubkey");
+    target.textContent = auditKey;
+    target.className = "copy-text";
+    target.title = "Verify an export with: bsv audit --verify DIR --pubkey KEY";
+  } catch (failure) {
+    target.textContent = `Unavailable: ${failure}`;
+    target.className = "copy-text is-error";
+  }
+  element("copy-audit-pubkey").disabled = !auditKey;
+}
+
+async function exportAudit() {
+  if (exportingAudit) return;
+  exportingAudit = true;
+  setAvailability();
+  const result = element("export-result");
+  result.textContent = "Exporting signed audit…";
+  try {
+    await run(async () => {
+      try {
+        const done = await invoke("export_audit");
+        result.textContent = `Saved ${plural(done.rows, "row")} in ${plural(done.segments, "segment")} to ${done.path}. Verify with: bsv audit --verify '${done.path.replace(/'/g, "'\\''")}' --pubkey ${done.pubkey}`;
+      } catch (failure) {
+        result.textContent = "";
+        throw failure;
+      }
+    });
+  } finally {
+    exportingAudit = false;
+    setAvailability();
+  }
+}
+
 function clearBackupForm() {
   element("export-backup").hidden = true;
   element("backup-vault-passphrase").value = "";
   element("backup-passphrase").value = "";
-  element("backup-signature").value = "";
-  element("backup-challenge-id").value = "";
-  element("copy-backup-challenge").hidden = true;
-  element("backup-approval-status").textContent = "Request a backup challenge, sign it with your paired Ed25519 key, then paste the signature.";
-  element("backup-approval-status").className = "approval-status";
-  pendingBackupChallengeText = "";
 }
 
-function sendBackupExport(vaultField, backupField, onSuccess, approvalOpts) {
-  let vaultPassphrase = vaultField.value;
-  let passphrase = backupField.value;
-  vaultField.value = "";
-  backupField.value = "";
-  let sigValue = approvalOpts?.sigField ? approvalOpts.sigField.value.trim() : "";
-  if (approvalOpts?.sigField) approvalOpts.sigField.value = "";
-  const challengeId = approvalOpts?.challengeField ? approvalOpts.challengeField.value.trim() : "";
-  const keyId = approvalOpts?.keyField ? approvalOpts.keyField.value.trim() : "";
-  const directGrant = approvalOpts?.approvalGrant ? approvalOpts.approvalGrant.trim() : "";
-
-  return run(async () => {
-    try {
-      let approvalGrant = directGrant || null;
-      if (!approvalGrant && challengeId && keyId && sigValue) {
-        let sub;
-        try {
-          sub = await invoke("submit_approval", { challengeId, keyId, signature: sigValue });
-        } finally {
-          sigValue = "";
-        }
-        approvalGrant = sub?.grant_id || null;
-      }
-      const result = await invoke("export_backup", { vaultPassphrase, passphrase, approvalGrant });
-      if (onSuccess) onSuccess(result);
-    } finally {
-      vaultPassphrase = "";
-      passphrase = "";
-      sigValue = "";
-    }
-  });
+function clearRestoreForm() {
+  element("restore-backup").hidden = true;
+  element("restore-vault-passphrase").value = "";
+  element("restore-passphrase").value = "";
+  element("restore-overwrite").checked = false;
 }
 
-function sendSecretDelete(name, vaultField, onSuccess, approvalOpts) {
-  let vaultPassphrase = vaultField.value;
-  vaultField.value = "";
-  let sigValue = approvalOpts?.sigField ? approvalOpts.sigField.value.trim() : "";
-  if (approvalOpts?.sigField) approvalOpts.sigField.value = "";
-  const challengeId = approvalOpts?.challengeField ? approvalOpts.challengeField.value.trim() : "";
-  const keyId = approvalOpts?.keyField ? approvalOpts.keyField.value.trim() : "";
-  const directGrant = approvalOpts?.approvalGrant ? approvalOpts.approvalGrant.trim() : "";
+function showImportOverwrite(visible) {
+  element("import-overwrite").hidden = !visible;
+  const field = element("import-vault-passphrase");
+  field.required = visible;
+  if (!visible) field.value = "";
+}
 
-  return run(async () => {
-    try {
-      let approvalGrant = directGrant || null;
-      if (!approvalGrant && challengeId && keyId && sigValue) {
-        let sub;
-        try {
-          sub = await invoke("submit_approval", { challengeId, keyId, signature: sigValue });
-        } finally {
-          sigValue = "";
-        }
-        approvalGrant = sub?.grant_id || null;
-      }
-      await invoke("remove_secret", { name, vaultPassphrase, approvalGrant });
-      if (onSuccess) onSuccess();
-    } finally {
-      vaultPassphrase = "";
-      sigValue = "";
-    }
-  });
+function updateImportOverwrite() {
+  const name = element("import-name").value;
+  showImportOverwrite(latestMetadata.some((item) => !item.name_redacted && item.name === name));
+}
+
+function sendBackupExport(vaultField, backupField) {
+  return sendGated("export_backup", {}, { vaultPassphrase: vaultField, passphrase: backupField });
+}
+
+function sendRestoreBackup(vaultField, backupField, overwriteField) {
+  return sendGated("restore_backup", { overwrite: Boolean(overwriteField.checked) }, { vaultPassphrase: vaultField, passphrase: backupField });
+}
+
+function sendSecretDelete(name, vaultField) {
+  return sendGated("remove_secret", { name }, { vaultPassphrase: vaultField });
+}
+
+function sendImport(name, kind, valueField, vaultField) {
+  const secrets = { value: valueField };
+  if (vaultField && vaultField.value) secrets.vaultPassphrase = vaultField;
+  return sendGated("import_secret", { name, kind }, secrets);
 }
 
 function sendSensitive(command, field, args, onSuccess) {
@@ -842,7 +1118,7 @@ function sendSensitive(command, field, args, onSuccess) {
   field.value = "";
   let request;
   try {
-    request = invoke(command, { ...args, [command === "import_secret" ? "value" : "passphrase"]: value });
+    request = invoke(command, { ...args, passphrase: value });
   } catch (failure) {
     setError(failure);
     return;
@@ -850,8 +1126,8 @@ function sendSensitive(command, field, args, onSuccess) {
     value = "";
   }
   void run(async () => {
-    const result = await request;
-    if (onSuccess) onSuccess(result);
+    await request;
+    if (onSuccess) onSuccess();
   });
 }
 
@@ -865,6 +1141,13 @@ document.addEventListener("keydown", (event) => {
     event.preventDefault();
     clearBackupForm();
     element("show-backup").focus();
+  } else if (!element("restore-backup").hidden) {
+    event.preventDefault();
+    clearRestoreForm();
+    element("show-restore").focus();
+  } else if (gatedApproval && !gatedBusy) {
+    event.preventDefault();
+    void cancelGatedApproval();
   }
 });
 element("theme").addEventListener("change", (event) => { document.documentElement.dataset.theme = event.target.value; });
@@ -878,56 +1161,27 @@ document.querySelectorAll("[data-secret-filter]").forEach((button) => button.add
 element("close-drawer").addEventListener("click", () => closeDrawer(true));
 element("open-import").addEventListener("click", () => {
   selectedSecret = null;
+  updateImportOverwrite();
   openDrawer("import", "Import secret", element("open-import"), element("import-name"));
 });
 element("quick-unlock").addEventListener("click", () => {
   showView("vault");
   openDrawer("unlock", "Unlock vault", element("quick-unlock"), element("passphrase"));
 });
-element("quick-lock").addEventListener("click", () => { void run(() => invoke("lock")); });
+element("quick-lock").addEventListener("click", () => {
+  if (gatedApproval) hideGatedApproval();
+  void run(() => invoke("lock"));
+});
 element("delete-secret").addEventListener("click", () => {
   if (!selectedSecret || selectedSecret.name_redacted) return;
   element("delete-secret-form").hidden = false;
-  element("delete-approval-block").hidden = !(currentState?.approvers_enrolled > 0);
   element("delete-vault-passphrase").focus();
 });
 element("cancel-delete").addEventListener("click", clearDeleteForm);
-element("request-delete-challenge").addEventListener("click", () => {
-  if (!selectedSecret || selectedSecret.name_redacted) return;
-  const name = selectedSecret.name;
-  void run(async () => {
-    const keyId = element("delete-key-id").value.trim() || null;
-    const ch = await invoke("remove_challenge", { name, keyId });
-    element("delete-challenge-id").value = ch.challenge_id || "";
-    pendingDeleteChallengeText = ch.canonical_json ? `bsv-approval-v1\n${ch.canonical_json}` : JSON.stringify(ch);
-    element("copy-delete-challenge").hidden = false;
-    element("delete-approval-status").textContent = "Challenge ready — copy and sign with your paired Ed25519 key.";
-    element("delete-approval-status").className = "approval-status";
-  });
-});
-element("copy-delete-challenge").addEventListener("click", () => {
-  if (!pendingDeleteChallengeText) return;
-  void Promise.resolve().then(() => navigator.clipboard.writeText(pendingDeleteChallengeText))
-    .then(() => { element("delete-approval-status").textContent = "Delete challenge copied."; })
-    .catch(setError);
-});
 element("delete-secret-form").addEventListener("submit", (event) => {
   event.preventDefault();
   if (!selectedSecret || selectedSecret.name_redacted) return;
-  const name = selectedSecret.name;
-  void sendSecretDelete(
-    name,
-    element("delete-vault-passphrase"),
-    () => {
-      clearDeleteForm();
-      closeDrawer(true);
-    },
-    {
-      challengeField: element("delete-challenge-id"),
-      keyField: element("delete-key-id"),
-      sigField: element("delete-signature")
-    }
-  );
+  void sendSecretDelete(selectedSecret.name, element("delete-vault-passphrase"));
 });
 element("copy-command").addEventListener("click", () => {
   if (!selectedSecret || selectedSecret.name_redacted) return;
@@ -940,62 +1194,52 @@ element("unlock").addEventListener("submit", (event) => {
   event.preventDefault();
   sendSensitive("unlock", element("passphrase"), {}, () => closeDrawer(false));
 });
+element("import-name").addEventListener("input", updateImportOverwrite);
 element("import").addEventListener("submit", (event) => {
   event.preventDefault();
-  sendSensitive("import_secret", element("import-value"), { name: element("import-name").value, kind: element("import-kind").value }, () => {
-    element("import-name").value = "";
-    closeDrawer(true);
-  });
+  void sendImport(element("import-name").value, element("import-kind").value, element("import-value"), element("import-vault-passphrase"));
 });
 element("show-backup").addEventListener("click", () => {
+  clearRestoreForm();
   element("export-backup").hidden = false;
-  element("backup-approval-block").hidden = !(currentState?.approvers_enrolled > 0);
   element("backup-vault-passphrase").focus();
 });
 element("cancel-backup").addEventListener("click", () => {
   clearBackupForm();
   element("show-backup").focus();
 });
-element("request-backup-challenge").addEventListener("click", () => {
-  void run(async () => {
-    const keyId = element("backup-key-id").value.trim() || null;
-    const ch = await invoke("backup_challenge", { keyId });
-    element("backup-challenge-id").value = ch.challenge_id || "";
-    pendingBackupChallengeText = ch.canonical_json ? `bsv-approval-v1\n${ch.canonical_json}` : JSON.stringify(ch);
-    element("copy-backup-challenge").hidden = false;
-    element("backup-approval-status").textContent = "Challenge ready — copy and sign with your paired Ed25519 key.";
-    element("backup-approval-status").className = "approval-status";
-  });
+element("show-restore").addEventListener("click", () => {
+  clearBackupForm();
+  element("restore-backup").hidden = false;
+  element("restore-vault-passphrase").focus();
 });
-element("copy-backup-challenge").addEventListener("click", () => {
-  if (!pendingBackupChallengeText) return;
-  void Promise.resolve().then(() => navigator.clipboard.writeText(pendingBackupChallengeText))
-    .then(() => { element("backup-approval-status").textContent = "Backup challenge copied."; })
-    .catch(setError);
+element("cancel-restore").addEventListener("click", () => {
+  clearRestoreForm();
+  element("show-restore").focus();
+});
+element("copy-gated-command").addEventListener("click", () => { void copyGatedCommand(); });
+element("cancel-gated-approval").addEventListener("click", () => { void cancelGatedApproval(); });
+element("gated-approval-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  void submitGatedApproval();
 });
 element("verify").addEventListener("click", () => { void run(async () => {
   element("verify-result").textContent = "";
   await invoke("verify_chain");
   element("verify-result").textContent = "✓ Chain verified";
 }); });
-element("export-audit").addEventListener("click", () => { void run(async () => {
-  element("export-result").textContent = `Saved: ${await invoke("export_audit")}`;
-}); });
+element("export-audit").addEventListener("click", () => { void exportAudit(); });
+element("copy-audit-pubkey").addEventListener("click", () => {
+  if (!auditKey) return;
+  void copyText(auditKey, () => { element("export-result").textContent = "Audit public key copied."; });
+});
 element("export-backup").addEventListener("submit", (event) => {
   event.preventDefault();
-  sendBackupExport(
-    element("backup-vault-passphrase"),
-    element("backup-passphrase"),
-    (path) => {
-      element("export-result").textContent = `Saved: ${path}`;
-      clearBackupForm();
-    },
-    {
-      challengeField: element("backup-challenge-id"),
-      keyField: element("backup-key-id"),
-      sigField: element("backup-signature")
-    }
-  );
+  void sendBackupExport(element("backup-vault-passphrase"), element("backup-passphrase"));
+});
+element("restore-backup").addEventListener("submit", (event) => {
+  event.preventDefault();
+  void sendRestoreBackup(element("restore-vault-passphrase"), element("restore-passphrase"), element("restore-overwrite"));
 });
 
 async function runDrill() {

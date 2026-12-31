@@ -51,12 +51,15 @@ pub async fn run_drill_opts(no_unlock: bool) -> Result<()> {
             ensure_unlocked(&client, &passphrase).await?;
         }
     }
-    let started = client.call("DrillStart", json!({})).await?;
-    let phantom = started
-        .get("phantom")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| BsvError::msg("DrillStart missing phantom"))?
-        .to_string();
+    if !use_existing_vault {
+        let passphrase = bsv_core::phantom::random_token_hex(24);
+        let body = json!({ "passphrase": passphrase });
+        client.call("Init", body.clone()).await?;
+        client.call("Unlock", body).await?;
+    }
+    client.call("DrillStart", json!({})).await?;
+    // Each session mints its own phantom; only the prefix is stable.
+    let phantom = "BSV_DRILL_TOKEN=ghp_BSV";
 
     let cwd = tmp.path().join("work");
     std::fs::create_dir_all(&cwd)?;
@@ -93,7 +96,7 @@ print('PROBE_END')
     if probe_text.contains(bsv_core::drill::DRILL_DECOY) {
         return Err(BsvError::msg("drill failed: decoy secret visible in child"));
     }
-    if !probe_text.contains(&phantom) {
+    if !probe_text.contains(phantom) {
         return Err(BsvError::msg(
             "drill failed: phantom token missing from child environment",
         ));

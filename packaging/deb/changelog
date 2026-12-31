@@ -1,3 +1,43 @@
+buttersauce-vault (1.0.1) unstable; urgency=high
+
+  * Bind each credential to its provider host, methods, paths and auth slot.
+    Phantom tokens are generated per session.
+  * Block responses that reflect a secret, including line-wrapped and
+    JSON-escaped Base64, and refuse compressed responses.
+  * Require approval for every session once an approver is paired, bind
+    approvals to the full request, and restrict session sockets to the
+    process tree that opened them.
+  * Close all connections and end running sessions on lock and expiry.
+  * Refuse drill requests before the vault exists, cap request sizes before
+    buffering, compile out test switches, and rate limit unlock attempts.
+  * Mount .git/hooks and .git/config read-only inside the sandbox.
+  * Read org policy, SIEM settings and pinned approvers from
+    /etc/buttersauce-vault in the packaged daemon, which ignored them before.
+  * Make /etc/buttersauce-vault/siem.toml readable only by root and the
+    daemon, including files installed by earlier releases.
+  * Stream signed audit exports in segments and keep sanitized host and path
+    details in audit entries.
+  * Allow several profiles in one session and forward terminal and pipe I/O.
+  * Stream large responses and follow redirects safely inside the proxy.
+  * Support approved import, removal, backup and restore from the CLI.
+  * Provide git identity and credentials, user toolchains, Node fetch proxying
+    and pinned SSH host keys.
+  * Expose the session CA at the system bundle path, route plain ssh through
+    the tunnel, and refuse IPv4-mapped and other embedded private addresses.
+  * Ship /usr/bin/bsv-approver and the paired-approval operator notes.
+  * Require the production license-issuer public key in official .deb builds
+    and reject any other key.
+  * Install third-party crate notices and correct the Debian copyright file.
+  * Load the Bubblewrap AppArmor profile only when the host restricts
+    unprivileged user namespaces and no other profile already attaches to
+    /usr/bin/bwrap.
+  * Fail package configuration when systemd is running and the daemon cannot
+    start; keep postinst idempotent for existing bsv-users members.
+  * Create /var/log/buttersauce-vault via systemd LogsDirectory, and cap
+    daemon memory and file descriptors.
+
+ -- Delusion Labs <support@buttersauce.dev>  Thu, 31 Dec 2026 01:00:00 +0000
+
 buttersauce-vault (1.0.0) unstable; urgency=medium
 
   * Initial v1.0.0 release.

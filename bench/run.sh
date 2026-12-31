@@ -20,9 +20,9 @@ NEED_SRT=0
 HAS_TOOL_ARG=0
 for arg in "$@"; do
   case "$arg" in
-    bsv|bsv-app) NEED_BSV=1; HAS_TOOL_ARG=1 ;;
-    srt) NEED_SRT=1; HAS_TOOL_ARG=1 ;;
-    baseline|blocked-net|nono|agentbox|docker-sandboxes|infisical) HAS_TOOL_ARG=1 ;;
+    bsv|bsv-fg|bsv-app) NEED_BSV=1; HAS_TOOL_ARG=1 ;;
+    srt|srt-fg) NEED_SRT=1; HAS_TOOL_ARG=1 ;;
+    baseline|blocked-net|nono|nono-fg|agentbox|docker-sandboxes|infisical) HAS_TOOL_ARG=1 ;;
   esac
 done
 if [[ "$HAS_TOOL_ARG" -eq 0 ]]; then

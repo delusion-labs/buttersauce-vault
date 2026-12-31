@@ -27,6 +27,12 @@ pub struct StoredGithubApp {
     pub pkcs8_der_hex: String,
 }
 
+impl Drop for StoredGithubApp {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.pkcs8_der_hex);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MintedToken {
     pub token: Zeroizing<String>,

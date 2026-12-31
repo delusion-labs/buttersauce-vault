@@ -1,14 +1,15 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 
 use crate::audit::Audit;
 use crate::error::Result;
+use crate::guard::SessionGuard;
 use crate::peer::peer_cred;
 use crate::ssh::{encode_ssh_string, signature_blob, LoadedSshKey};
 
@@ -23,11 +24,9 @@ const MAX_AGENT_FRAME: usize = 256 * 1024;
 
 pub struct AgentState {
     pub keys: Vec<LoadedSshKey>,
-    pub owner_uid: u32,
+    pub guard: SessionGuard,
     pub sock: PathBuf,
     pub audit: Arc<Mutex<Audit>>,
-    pub shutdown: Arc<Notify>,
-    pub live: Arc<AtomicBool>,
 }
 
 struct BindState {
@@ -35,41 +34,28 @@ struct BindState {
 }
 
 pub async fn serve_agent(listener: UnixListener, state: Arc<AgentState>) -> Result<()> {
-    loop {
-        if !state.live.load(Ordering::SeqCst) {
-            close_agent_socket(&state);
-            break;
-        }
-        tokio::select! {
-            _ = state.shutdown.notified() => {
-                close_agent_socket(&state);
-                break;
+    let mut conns = JoinSet::new();
+    while let Some(accepted) = state.guard.run(listener.accept()).await {
+        let Ok((stream, _)) = accepted else {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            continue;
+        };
+        let st = Arc::clone(&state);
+        state.guard.spawn(&mut conns, async move {
+            if handle_agent_client(stream, st).await.is_err() {
+                tracing::debug!("ssh agent client failed");
             }
-            accepted = listener.accept() => {
-                let (stream, _) = accepted?;
-                if !state.live.load(Ordering::SeqCst) {
-                    close_agent_socket(&state);
-                    break;
-                }
-                let state = Arc::clone(&state);
-                tokio::spawn(async move {
-                    if handle_agent_client(stream, state).await.is_err() {
-                        tracing::debug!("ssh agent client failed");
-                    }
-                });
-            }
-        }
+        });
     }
-    Ok(())
-}
-
-fn close_agent_socket(state: &AgentState) {
+    drop(listener);
     let _ = std::fs::remove_file(&state.sock);
+    conns.shutdown().await;
+    Ok(())
 }
 
 async fn handle_agent_client(mut stream: UnixStream, state: Arc<AgentState>) -> Result<()> {
     let cred = peer_cred(&stream)?;
-    if cred.uid != state.owner_uid {
+    if !state.guard.owner.covers(&cred) {
         let audit = state.audit.lock().await;
         let _ = audit.append(
             "deny",
@@ -77,14 +63,14 @@ async fn handle_agent_client(mut stream: UnixStream, state: Arc<AgentState>) -> 
                 "reason": "DENIED_PEER",
                 "socket": "ssh-agent",
                 "uid": cred.uid,
-                "owner_uid": state.owner_uid
+                "owner_uid": state.guard.owner.uid
             }),
         );
         return Ok(());
     }
     let mut bind = BindState { bound: false };
     loop {
-        if !state.live.load(Ordering::SeqCst) {
+        if state.guard.is_cancelled() {
             break;
         }
         let payload = match read_agent_frame(&mut stream).await {
@@ -152,7 +138,7 @@ async fn sign_request(body: &[u8], state: &AgentState, bind: &BindState) -> Resu
     let Some((data, _)) = read_ssh_string(rest) else {
         return deny_sign(state, "malformed sign payload").await;
     };
-    if !state.live.load(Ordering::SeqCst) {
+    if state.guard.is_cancelled() {
         return deny_sign(state, "session closed").await;
     }
     // Require OpenSSH session-bind@openssh.com before signing so bare unbound

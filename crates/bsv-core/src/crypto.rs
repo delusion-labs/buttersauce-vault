@@ -45,8 +45,23 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
     bytes
 }
 
+/// Reduced KDF cost exists only in test builds.
 pub fn kdf_fast() -> bool {
-    matches!(std::env::var("BSV_KDF_FAST").as_deref(), Ok("1"))
+    cfg!(any(test, feature = "test-hooks"))
+        && matches!(std::env::var("BSV_KDF_FAST").as_deref(), Ok("1"))
+}
+
+pub const MIN_PASSPHRASE_LEN: usize = 12;
+
+/// Policy for newly chosen passphrases. Existing vaults still unlock.
+pub fn check_new_passphrase(passphrase: &str) -> Result<()> {
+    let min = if kdf_fast() { 8 } else { MIN_PASSPHRASE_LEN };
+    if passphrase.chars().count() < min {
+        return Err(BsvError::msg(format!(
+            "WEAK_PASSPHRASE: passphrase must be at least {min} characters"
+        )));
+    }
+    Ok(())
 }
 
 pub fn derive_kek(passphrase: &str, salt: &[u8]) -> Result<SecretKey> {

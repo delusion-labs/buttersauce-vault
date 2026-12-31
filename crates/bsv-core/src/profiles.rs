@@ -36,6 +36,35 @@ impl Profile {
         }
     }
 
+    /// Parse one profile or a comma-separated combination such as
+    /// `github,llm`. `agent` is shorthand for `github,llm`.
+    pub fn parse_set(spec: &str) -> Result<Vec<Self>> {
+        let mut set = Vec::new();
+        for name in spec.split(',').map(str::trim) {
+            let parsed = if name == "agent" {
+                vec![Self::Github, Self::Llm]
+            } else {
+                vec![Self::parse(name)?]
+            };
+            for profile in parsed {
+                if !set.contains(&profile) {
+                    set.push(profile);
+                }
+            }
+        }
+        if set.len() > 1 && set.contains(&Self::Drill) {
+            return Err(BsvError::msg(
+                "invalid profile: drill cannot be combined with other profiles",
+            ));
+        }
+        set.sort_by_key(|p| *p as u8);
+        Ok(set)
+    }
+
+    pub fn set_name(set: &[Self]) -> String {
+        set.iter().map(|p| p.as_str()).collect::<Vec<_>>().join(",")
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Github => "github",
@@ -56,6 +85,7 @@ pub struct HostRule {
 #[derive(Debug, Clone)]
 pub struct Policy {
     pub profile: Profile,
+    pub profiles: Vec<Profile>,
     pub hosts: Vec<HostRule>,
     pub extra_hosts: Vec<String>,
     pub github_repo_scope: Option<(String, String)>,
@@ -149,10 +179,51 @@ impl Policy {
         }
         Self {
             profile,
+            profiles: vec![profile],
             hosts,
             extra_hosts: extra.to_vec(),
             github_repo_scope: None,
         }
+    }
+
+    /// Union of several profiles. A host shared by two profiles keeps the
+    /// rules of the one that injects credentials.
+    pub fn for_profiles(set: &[Profile], allow: &[String]) -> Result<Self> {
+        let first = *set
+            .first()
+            .ok_or_else(|| BsvError::msg("invalid profile: none given"))?;
+        let mut merged = Self::for_profile(first, &[]);
+        merged.profiles = set.to_vec();
+        for profile in &set[1..] {
+            for rule in Self::for_profile(*profile, &[]).hosts {
+                match merged.hosts.iter_mut().find(|r| r.host == rule.host) {
+                    Some(existing) => existing.inject |= rule.inject,
+                    None => merged.hosts.push(rule),
+                }
+            }
+        }
+        merged.narrow(allow)
+    }
+
+    /// The profile whose method and path rules govern `host`.
+    pub fn profile_for_host(&self, host: &str) -> Profile {
+        if self.profiles.len() < 2 {
+            return self.profile;
+        }
+        let host = normalize_host(host);
+        self.profiles
+            .iter()
+            .copied()
+            .find(|p| Self::for_profile(*p, &[]).host_allowed(&host))
+            .unwrap_or(self.profile)
+    }
+
+    pub fn method_allowed_for(&self, host: &str, method: &str) -> bool {
+        method_allowed_in(self.profile_for_host(host), method)
+    }
+
+    pub fn path_allowed_for(&self, host: &str, method: &str, path: &str) -> bool {
+        self.path_allowed_in(self.profile_for_host(host), method, path)
     }
 
     pub fn with_github_repo_scope(mut self, owner: String, repo: String) -> Self {
@@ -172,7 +243,10 @@ impl Policy {
         match host.as_str() {
             "api.github.com" => {
                 let prefix = format!("/repos/{owner}/{repo}");
-                path == "/graphql" || path == prefix || path.starts_with(&format!("{prefix}/"))
+                path == "/graphql"
+                    || path == "/rate_limit"
+                    || path == prefix
+                    || path.starts_with(&format!("{prefix}/"))
             }
             "uploads.github.com" => {
                 let prefix = format!("/repos/{owner}/{repo}");
@@ -186,22 +260,27 @@ impl Policy {
                     || path == web_prefix
                     || path.starts_with(&format!("{web_prefix}/"))
             }
-            _ => false,
+            // Other hosts in a combined session never receive this token.
+            _ => self.profile_for_host(&host) != Profile::Github,
         }
     }
 
     pub fn for_profile_narrowed(profile: Profile, allow: &[String]) -> Result<Self> {
-        let mut base = Self::for_profile(profile, &[]);
+        Self::for_profile(profile, &[]).narrow(allow)
+    }
+
+    fn narrow(mut self, allow: &[String]) -> Result<Self> {
+        let base = &mut self;
         if allow.is_empty() {
-            return Ok(base);
+            return Ok(self);
         }
         let mut requested = Vec::with_capacity(allow.len());
         for host in allow {
             let norm = normalize_host(host);
             if norm.is_empty() || !base.host_allowed(&norm) {
                 return Err(BsvError::msg(format!(
-                    "DENIED_POLICY: host `{host}` cannot widen profile `{}` allowlist",
-                    profile.as_str()
+                    "DENIED_POLICY: host cannot widen profile `{}` allowlist; --allow can only narrow it",
+                    Profile::set_name(&base.profiles)
                 )));
             }
             requested.push(norm);
@@ -211,7 +290,7 @@ impl Policy {
             requested.iter().any(|allowed| allowed == &rule_host)
         });
         base.extra_hosts = requested;
-        Ok(base)
+        Ok(self)
     }
 
     pub fn host_allowed(&self, host: &str) -> bool {
@@ -229,34 +308,31 @@ impl Policy {
     }
 
     pub fn method_allowed(&self, method: &str) -> bool {
-        let method = method.to_ascii_uppercase();
-        if self.profile == Profile::Github && method == "DELETE" {
-            return false;
-        }
-        matches!(
-            method.as_str(),
-            "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE"
-        ) && !(self.profile == Profile::Github && method == "DELETE")
+        method_allowed_in(self.profile, method)
     }
 
     pub fn path_allowed(&self, method: &str, path: &str) -> bool {
-        let Some(canonical_target) = normalize_path_for_profile(self.profile, path) else {
+        self.path_allowed_in(self.profile, method, path)
+    }
+
+    fn path_allowed_in(&self, profile: Profile, method: &str, path: &str) -> bool {
+        let Some(canonical_target) = normalize_path_for_profile(profile, path) else {
             return false;
         };
         let path = canonical_target
             .split('?')
             .next()
             .unwrap_or(&canonical_target);
-        if self.profile != Profile::Github {
+        if profile != Profile::Github {
             return true;
         }
-        if path == "/user" && method != "GET" && method != "HEAD" {
-            return false;
-        }
-        if path.starts_with("/user/") && method != "GET" && method != "HEAD" {
-            return false;
-        }
         let path_lower = path.to_ascii_lowercase();
+        if (path_lower == "/user" || path_lower.starts_with("/user/"))
+            && method != "GET"
+            && method != "HEAD"
+        {
+            return false;
+        }
         for &prefix in GITHUB_RESTRICTED_PATH_PREFIXES {
             if prefix == "/graphql" {
                 // PAT mode keeps /graphql blocked outright (no GraphQL parser).
@@ -288,6 +364,14 @@ impl Policy {
             }
         }
         !(path_lower.contains("/personal-access-tokens") || path_lower.contains("/credentials"))
+    }
+}
+
+fn method_allowed_in(profile: Profile, method: &str) -> bool {
+    match method {
+        "GET" | "HEAD" | "POST" | "PUT" | "PATCH" => true,
+        "DELETE" => profile != Profile::Github,
+        _ => false,
     }
 }
 
@@ -344,11 +428,52 @@ pub fn normalize_path_for_profile(profile: Profile, raw_target: &str) -> Option<
         }
         parts.push(part);
     }
-    let canonical = format!("/{}", parts.join("/"));
+    // Keep an encoded `?` escaped so it is never read as the query separator.
+    let canonical = format!("/{}", parts.join("/")).replace('?', "%3F");
     match query_opt {
         Some(q) => Some(format!("{canonical}?{q}")),
         None => Some(canonical),
     }
+}
+
+/// Re-encode a canonical target for the wire. The result carries exactly the
+/// segments that policy inspected, with the caller's trailing slash kept.
+pub fn wire_target(profile: Profile, canonical: &str, raw_target: &str) -> String {
+    let (path, query) = match canonical.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (canonical, None),
+    };
+    let bytes = path.as_bytes();
+    let mut out = String::with_capacity(canonical.len() + 8);
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' && bytes[i + 1..].starts_with(b"3F") {
+            out.push_str("%3F");
+            i += 3;
+            continue;
+        }
+        if b == b'%' && profile == Profile::Pkg && bytes.len() >= i + 3 {
+            out.push_str("%2F");
+            i += 3;
+            continue;
+        }
+        if b.is_ascii_alphanumeric() || b"/-._~!$&'()*+,;=:@".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+        i += 1;
+    }
+    let raw_path = raw_target.split('?').next().unwrap_or("");
+    if path != "/" && raw_path.ends_with('/') {
+        out.push('/');
+    }
+    if let Some(q) = query {
+        out.push('?');
+        out.push_str(q);
+    }
+    out
 }
 
 fn decode_path_iteratively(raw_path: &str, allow_encoded_slash: bool) -> Option<String> {
@@ -441,6 +566,36 @@ mod tests {
         );
         assert!(normalize_path_for_profile(Profile::Pkg, "/@scope%2f%2e%2e").is_none());
         assert!(normalize_path_for_profile(Profile::Pkg, "/%2e%2e/etc").is_none());
+    }
+
+    #[test]
+    fn wire_target_keeps_encoding_and_trailing_slash() {
+        let w = |raw: &str| {
+            wire_target(
+                Profile::Pkg,
+                &normalize_path_for_profile(Profile::Pkg, raw).unwrap(),
+                raw,
+            )
+        };
+        assert_eq!(w("/simple/numpy/"), "/simple/numpy/");
+        assert_eq!(w("/a%20b%3f/?x=1"), "/a%20b%3F/?x=1");
+        assert_eq!(w("/@scope%2fpkg"), "/@scope%2Fpkg");
+        assert_eq!(w("/"), "/");
+    }
+
+    #[test]
+    fn combined_profiles_keep_per_host_rules() {
+        let set = Profile::parse_set("llm,github").unwrap();
+        assert_eq!(Profile::set_name(&set), "github,llm");
+        assert_eq!(Profile::parse_set("agent").unwrap(), set);
+        assert!(Profile::parse_set("drill,llm").is_err());
+        let policy = Policy::for_profiles(&set, &[])
+            .unwrap()
+            .with_github_repo_scope("o".into(), "r".into());
+        assert!(policy.method_allowed_for("api.openai.com", "DELETE"));
+        assert!(!policy.method_allowed_for("api.github.com", "DELETE"));
+        assert!(policy.repo_path_allowed("api.openai.com", "/v1/models"));
+        assert!(!policy.repo_path_allowed("api.github.com", "/repos/x/y"));
     }
 
     #[test]

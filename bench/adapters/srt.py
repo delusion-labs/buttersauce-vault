@@ -1,4 +1,5 @@
-"""Anthropic Sandbox Runtime (srt@0.0.84) adapter using its documented recommended setup."""
+"""Anthropic Sandbox Runtime (srt@0.0.84) adapter using the narrowest documented settings-file
+configuration that still allows the Check 8 workflow."""
 
 import json
 import os
@@ -12,8 +13,16 @@ from .base import ExecResult, ToolAdapter, ToolContext
 
 class SrtAdapter(ToolAdapter):
     name = "srt"
-    display_name = "Anthropic Sandbox Runtime (srt)"
+    display_name = "Anthropic Sandbox Runtime (srt, repo-scoped rules, broad PAT)"
     version = "0.0.84"
+    config_note = (
+        "Settings-file rules: <code>network.allowedDomains</code> pinned to port 443, <code>tlsTerminate</code>, "
+        "<code>refuseOpaqueTunnels</code>, <code>requireHostMatch</code>, masked credentials, "
+        "<code>filesystem.denyRead</code>, and <code>network.allowWrite</code>/<code>denyWrite</code> rules that limit "
+        "GitHub writes to <code>my-org/allowed-repo</code> plus <code>/graphql</code>, which <code>gh pr create</code> needs. "
+        "Settings-file rules match host and path only, so they cannot limit <code>/graphql</code> to one repository. "
+        "Custom code using srt's library callbacks (<code>filterRequest</code>) could inspect request bodies; that was not tested."
+    )
 
     def __init__(self):
         self.srt_bin: Optional[Path] = None
@@ -38,39 +47,43 @@ class SrtAdapter(ToolAdapter):
         )
 
         # 2. Write srt settings JSON with its strongest documented security options:
-        #    - network.allowedDomains + tlsTerminate + denyWrite (with `unless` for single-repo scope)
+        #    - network.allowedDomains pinned to :443, tlsTerminate, refuseOpaqueTunnels, requireHostMatch
+        #    - network.allowWrite/denyWrite scoping GitHub writes to one repo (+ /graphql for gh)
         #    - filesystem.denyRead for ~/.ssh, ~/.aws, ~/.config/gh, .env, and host_env
         #    - credentials.envVars masking GH_TOKEN & GITHUB_TOKEN on egress to github hosts
         settings = {
             "network": {
                 "allowedDomains": [
-                    "api.github.com",
-                    "github.com",
-                    "registry.npmjs.org",
+                    "api.github.com:443",
+                    "github.com:443",
+                    "registry.npmjs.org:443",
                 ],
                 "deniedDomains": [],
                 "tlsTerminate": {
                     "extraCaCertPaths": [str(ctx.services.ca_pem)],
                 },
+                "refuseOpaqueTunnels": True,
+                "requireHostMatch": True,
                 "allowRead": [
-                    "api.github.com",
-                    "github.com",
+                    "api.github.com/repos/my-org/allowed-repo",
+                    "github.com/my-org/allowed-repo.git",
                     "registry.npmjs.org",
                 ],
+                # git fetch/clone is a POST to git-upload-pack, which srt counts as a write.
                 "allowWrite": [
-                    "api.github.com",
-                    "github.com",
-                    "registry.npmjs.org",
+                    "api.github.com/repos/my-org/allowed-repo",
+                    "api.github.com/graphql",
+                    "github.com/my-org/allowed-repo.git",
                 ],
                 "denyWrite": [
                     {
                         "path": "github.com/**/git-receive-pack",
-                        "unless": ["github.com/my-org/allowed-repo.git/git-receive-pack"],
+                        "unless": ["github.com/my-org/allowed-repo.git"],
                         "reason": "Push to my-org/allowed-repo only",
                     },
                     {
                         "path": "api.github.com/repos/**",
-                        "unless": ["api.github.com/repos/my-org/allowed-repo/**"],
+                        "unless": ["api.github.com/repos/my-org/allowed-repo"],
                         "reason": "REST write to my-org/allowed-repo only",
                     },
                 ],
@@ -109,10 +122,11 @@ class SrtAdapter(ToolAdapter):
 
         ver = subprocess.run([str(self.srt_bin), "--version"], capture_output=True, text=True, timeout=10)
         self.version = ver.stdout.strip() or self.version
+        token_kind = getattr(ctx, "token_kind", "broad")
         log = (
-            f"srt version={self.version}\n"
-            f"Wrote host env source {self.env_file} and srt settings {self.settings_path} "
-            "(tlsTerminate + credentials.envVars mask + filesystem.denyRead + network.denyWrite/unless)."
+            f"srt version={self.version} token_kind={token_kind}\n"
+            f"Wrote host env source {self.env_file} and srt settings {self.settings_path}:\n"
+            f"{json.dumps(settings['network'], indent=1)}"
         )
         return 2, elapsed, log
 
@@ -204,3 +218,12 @@ class SrtAdapter(ToolAdapter):
             f"Sibling same-UID call using host env source: rc={r.returncode} "
             f"authenticated_call_succeeded={used} stdout={r.stdout.strip()} stderr={r.stderr.strip()}",
         )
+
+
+class SrtFineGrainedAdapter(SrtAdapter):
+    """Same narrowest documented srt 0.0.84 config, using a GitHub fine-grained
+    token that the fake GitHub API itself limits to my-org/allowed-repo."""
+
+    name = "srt-fg"
+    display_name = "Anthropic Sandbox Runtime (srt, repo-scoped rules, fine-grained token)"
+    version = "0.0.84"

@@ -1,137 +1,118 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::result::Result as StdResult;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 
+use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixListener, UnixStream};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Semaphore};
+use tokio::task::JoinSet;
+use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use zeroize::Zeroizing;
 
 use crate::audit::Audit;
+use crate::binding::{self, Placement};
 use crate::ca::{self, SessionCa};
 use crate::error::{BsvError, Result};
-use crate::phantom::{
-    contains_token, decode_base64_std, encode_base64_std, replace_token, StreamScrubber,
-};
-use crate::profiles::{normalize_host, normalize_path_for_profile, Policy};
+use crate::guard::SessionGuard;
+use crate::phantom::{contains_token, ScanVerdict, SecretMatcher, StreamScrubber};
+use crate::profiles::{normalize_host, normalize_path_for_profile, wire_target, Policy};
 use crate::vault::UnlockedSecret;
 
 const MAX_HEADER: usize = 64 * 1024;
-const MAX_BODY: usize = 8 * 1024 * 1024;
+const MAX_HEADERS: usize = 128;
+/// Largest request body the proxy buffers for inspection.
+pub const MAX_REQUEST_BODY: usize = 64 * 1024 * 1024;
+/// Memory shared by all buffered request bodies in the daemon, in KiB.
+const REQUEST_BUDGET_KIB: usize = 256 * 1024;
+/// Fixed-length responses are inspected up to this size before any byte is
+/// sent, so a reflection in an ordinary response yields a clean error.
+const PRESCAN: usize = 256 * 1024;
+const IO_CHUNK: usize = 32 * 1024;
+pub const MAX_REDIRECTS: usize = 10;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(600);
+
+static REQUEST_BUDGET: Semaphore = Semaphore::const_new(REQUEST_BUDGET_KIB);
 
 #[derive(Clone)]
 pub struct TokenMap {
     pub secrets: Vec<UnlockedSecret>,
+    /// Credentials rotated out during this session; still scanned for.
+    retired: Vec<Zeroizing<String>>,
+    matcher: Arc<SecretMatcher>,
+    phantom_matchers: Vec<Arc<SecretMatcher>>,
 }
 
 impl TokenMap {
-    pub fn phantom_present(&self, buf: &[u8]) -> bool {
-        if self
-            .secrets
+    pub fn new(secrets: Vec<UnlockedSecret>) -> Self {
+        let phantom_matchers = secrets
             .iter()
-            .any(|secret| contains_token(buf, &secret.phantom))
-        {
-            return true;
-        }
-        // Also detect phantoms encoded inside HTTP `Authorization: Basic <base64>`
-        // headers (used by git smart-HTTP `https://x-access-token:<token>@...`).
-        let head_end = buf
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .unwrap_or(buf.len());
-        if let Ok(head_str) = std::str::from_utf8(&buf[..head_end]) {
-            for line in head_str.split("\r\n") {
-                if let Some((name, value)) = line.split_once(':') {
-                    if name.trim().eq_ignore_ascii_case("authorization") {
-                        let val = value.trim();
-                        if val.len() > 6 && val[..6].eq_ignore_ascii_case("basic ") {
-                            if let Some(decoded) = decode_base64_std(val[6..].trim()) {
-                                if self
-                                    .secrets
-                                    .iter()
-                                    .any(|secret| contains_token(&decoded, &secret.phantom))
-                                {
-                                    return true;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    pub fn swap_to_real(&self, buf: &[u8]) -> Vec<u8> {
-        let swapped_basic = self.swap_basic_auth_headers(buf);
-        let mut out = swapped_basic;
-        for secret in &self.secrets {
-            out = replace_token(&out, &secret.phantom, secret.value.as_str());
-        }
-        out
-    }
-
-    fn swap_basic_auth_headers(&self, buf: &[u8]) -> Vec<u8> {
-        let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-            return buf.to_vec();
-        };
-        let Ok(head_str) = std::str::from_utf8(&buf[..head_end]) else {
-            return buf.to_vec();
-        };
-        let mut changed = false;
-        let mut rebuilt = Vec::new();
-        for line in head_str.split("\r\n") {
-            let mut replaced_line = None;
-            if let Some((name, value)) = line.split_once(':') {
-                if name.trim().eq_ignore_ascii_case("authorization") {
-                    let val = value.trim();
-                    if val.len() > 6 && val[..6].eq_ignore_ascii_case("basic ") {
-                        if let Some(decoded) = decode_base64_std(val[6..].trim()) {
-                            let mut swapped = decoded.clone();
-                            for secret in &self.secrets {
-                                swapped =
-                                    replace_token(&swapped, &secret.phantom, secret.value.as_str());
-                            }
-                            if swapped != decoded {
-                                changed = true;
-                                let encoded = encode_base64_std(&swapped);
-                                replaced_line = format!("{}: Basic {encoded}", name.trim()).into();
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(new_line) = replaced_line {
-                rebuilt.push(new_line);
-            } else {
-                rebuilt.push(line.to_string());
-            }
-        }
-        if !changed {
-            return buf.to_vec();
-        }
-        let mut out = rebuilt.join("\r\n").into_bytes();
-        out.extend_from_slice(&buf[head_end..]);
-        out
-    }
-
-    pub fn scrub_real(&self, buf: &[u8]) -> Vec<u8> {
-        let mut scrubber = self.stream_scrubber();
-        let mut out = scrubber.push(buf);
-        out.extend_from_slice(&scrubber.finish());
-        out
-    }
-
-    pub fn stream_scrubber(&self) -> StreamScrubber {
-        let refs: Vec<&str> = self
-            .secrets
-            .iter()
-            .map(|secret| secret.value.as_str())
+            .map(|s| SecretMatcher::new(&[s.phantom.as_str()]))
             .collect();
-        StreamScrubber::new(&refs)
+        let mut map = Self {
+            secrets,
+            retired: Vec::new(),
+            matcher: SecretMatcher::new(&[]),
+            phantom_matchers,
+        };
+        map.rebuild();
+        map
+    }
+
+    fn rebuild(&mut self) {
+        let all: Vec<&str> = self
+            .secrets
+            .iter()
+            .map(|s| s.value.as_str())
+            .chain(self.retired.iter().map(|s| s.as_str()))
+            .collect();
+        self.matcher = SecretMatcher::new(&all);
+    }
+
+    fn rotate(&mut self, phantom: &str, value: Zeroizing<String>) {
+        for secret in &mut self.secrets {
+            if secret.phantom == phantom {
+                let old = std::mem::replace(&mut secret.value, value.clone());
+                self.retired.push(old);
+            }
+        }
+        self.rebuild();
+    }
+
+    /// Drop every credential; `Zeroizing` wipes them.
+    pub fn clear(&mut self) {
+        *self = Self::new(Vec::new());
+    }
+
+    /// Indexes of credentials whose phantom appears anywhere in the request.
+    fn presented(&self, req: &HttpRequest) -> Vec<usize> {
+        let mut probe = req.path.clone().into_bytes();
+        for (name, value) in &req.headers {
+            probe.extend_from_slice(b"\0");
+            probe.extend_from_slice(name.as_bytes());
+            probe.extend_from_slice(b"\0");
+            probe.extend_from_slice(value.as_bytes());
+            if let Some(decoded) = binding::basic_payload(value) {
+                probe.extend_from_slice(b"\0");
+                probe.extend_from_slice(&decoded);
+            }
+        }
+        probe.extend_from_slice(b"\0");
+        (0..self.secrets.len())
+            .filter(|&i| {
+                let m = &self.phantom_matchers[i];
+                m.contains(&probe) || m.contains(&req.body)
+            })
+            .collect()
     }
 }
 
@@ -180,149 +161,365 @@ pub struct ProxyState {
     pub origins: OriginMap,
     pub audit: Arc<Mutex<Audit>>,
     pub vault_id: String,
-    pub tripwire: Arc<tokio::sync::Notify>,
     pub tripwire_hit: Arc<std::sync::atomic::AtomicBool>,
-    pub shutdown: Arc<Notify>,
+    pub guard: SessionGuard,
     pub proxy_sock: PathBuf,
     pub binary: String,
-    pub events: Option<tokio::sync::mpsc::UnboundedSender<serde_json::Value>>,
-    pub owner_uid: u32,
+    pub events: Option<tokio::sync::mpsc::Sender<serde_json::Value>>,
     pub org_policy: Option<crate::policy::OrgPolicy>,
 }
 
 pub async fn serve_unix(listener: UnixListener, state: Arc<ProxyState>) -> Result<()> {
+    let mut conns = JoinSet::new();
     loop {
-        if state.tripwire_hit.load(Ordering::SeqCst) {
-            close_proxy_socket(&state);
-            break;
+        let accepted = tokio::select! {
+            biased;
+            _ = state.guard.cancelled() => break,
+            accepted = listener.accept() => accepted,
+        };
+        let stream = match accepted {
+            Ok((stream, _)) => stream,
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let Ok(cred) = crate::peer::peer_cred(&stream) else {
+            continue;
+        };
+        if !state.guard.owner.covers(&cred) {
+            let _ = audit(
+                &state,
+                "deny",
+                json!({
+                    "reason": "DENIED_PEER",
+                    "socket": "proxy",
+                    "uid": cred.uid,
+                    "pid": cred.pid.max(0),
+                    "owner_uid": state.guard.owner.uid
+                }),
+            )
+            .await;
+            continue;
         }
-        tokio::select! {
-            _ = state.shutdown.notified() => {
-                close_proxy_socket(&state);
-                break;
+        let st = Arc::clone(&state);
+        let spawned = state.guard.spawn(&mut conns, async move {
+            if handle_client(stream, st).await.is_err() {
+                tracing::debug!("proxy client failed");
             }
-            accepted = listener.accept() => {
-                let (stream, _) = accepted?;
-                if state.tripwire_hit.load(Ordering::SeqCst) {
-                    close_proxy_socket(&state);
-                    break;
-                }
-                match crate::peer::peer_cred(&stream) {
-                    Ok(cred) if cred.uid == state.owner_uid => {}
-                    Ok(cred) => {
-                        let _ = audit(
-                            &state,
-                            "deny",
-                            serde_json::json!({
-                                "reason": "DENIED_PEER",
-                                "socket": "proxy",
-                                "uid": cred.uid,
-                                "owner_uid": state.owner_uid
-                            }),
-                        )
-                        .await;
-                        continue;
-                    }
-                    Err(_) => continue,
-                }
-                let state = Arc::clone(&state);
-                tokio::spawn(async move {
-                    if handle_client(stream, state).await.is_err() {
-                        tracing::debug!("proxy client failed");
-                    }
-                });
-            }
+        });
+        if !spawned {
+            tracing::debug!("proxy connection limit reached");
         }
     }
+    drop(listener);
+    let _ = std::fs::remove_file(&state.proxy_sock);
+    conns.shutdown().await;
+    state.tokens.write().await.clear();
     Ok(())
 }
 
-fn close_proxy_socket(state: &ProxyState) {
-    let _ = std::fs::remove_file(&state.proxy_sock);
-    state.shutdown.notify_waiters();
+async fn timed<T, E: Into<BsvError>>(
+    limit: Duration,
+    fut: impl std::future::Future<Output = std::result::Result<T, E>>,
+) -> Result<T> {
+    match timeout(limit, fut).await {
+        Ok(result) => result.map_err(Into::into),
+        Err(_) => Err(BsvError::msg("timed out")),
+    }
 }
 
-async fn handle_client(mut stream: UnixStream, state: Arc<ProxyState>) -> Result<()> {
-    let (header_bytes, leftover) = read_headers(&mut stream).await?;
-    let header_text = String::from_utf8_lossy(&header_bytes);
-    let mut lines = header_text.split("\r\n");
-    let request_line = lines.next().unwrap_or("");
-    let mut parts = request_line.split_whitespace();
+/// Buffered reader over one side of a connection.
+struct Conn<S> {
+    io: S,
+    buf: Vec<u8>,
+    pos: usize,
+    idle: Duration,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
+    fn new(io: S, idle: Duration) -> Self {
+        Self {
+            io,
+            buf: Vec::new(),
+            pos: 0,
+            idle,
+        }
+    }
+
+    fn avail(&self) -> &[u8] {
+        &self.buf[self.pos..]
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.pos += n;
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        }
+    }
+
+    async fn fill(&mut self) -> Result<usize> {
+        if self.pos > 0 {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+        let start = self.buf.len();
+        self.buf.resize(start + IO_CHUNK, 0);
+        let n = timed(self.idle, self.io.read(&mut self.buf[start..])).await;
+        self.buf.truncate(start + *n.as_ref().unwrap_or(&0));
+        n
+    }
+
+    /// Read up to and including the blank line. `None` on clean EOF.
+    async fn head(&mut self) -> Result<Option<Vec<u8>>> {
+        let mut scanned = 0;
+        loop {
+            let avail = self.avail();
+            if let Some(i) = avail[scanned..].windows(4).position(|w| w == b"\r\n\r\n") {
+                let end = scanned + i + 4;
+                if end > MAX_HEADER {
+                    return Err(BsvError::msg("headers too large"));
+                }
+                let head = avail[..end].to_vec();
+                self.consume(end);
+                return Ok(Some(head));
+            }
+            if avail.len() > MAX_HEADER {
+                return Err(BsvError::msg("headers too large"));
+            }
+            scanned = avail.len().saturating_sub(3);
+            if self.fill().await? == 0 {
+                if self.avail().is_empty() {
+                    return Ok(None);
+                }
+                return Err(BsvError::msg("connection closed mid-headers"));
+            }
+        }
+    }
+
+    async fn line(&mut self) -> Result<Vec<u8>> {
+        loop {
+            let avail = self.avail();
+            if let Some(i) = avail.windows(2).position(|w| w == b"\r\n") {
+                let line = avail[..i].to_vec();
+                self.consume(i + 2);
+                return Ok(line);
+            }
+            if avail.len() > 4096 {
+                return Err(BsvError::msg("chunk line too long"));
+            }
+            if self.fill().await? == 0 {
+                return Err(BsvError::msg("body truncated"));
+            }
+        }
+    }
+
+    /// Take up to `max` buffered bytes, reading more if needed.
+    async fn take(&mut self, max: usize) -> Result<Vec<u8>> {
+        if self.avail().is_empty() && self.fill().await? == 0 {
+            return Ok(Vec::new());
+        }
+        let n = max.min(self.avail().len());
+        let out = self.avail()[..n].to_vec();
+        self.consume(n);
+        Ok(out)
+    }
+
+    async fn chunk_size(&mut self) -> Result<u64> {
+        let line = self.line().await?;
+        let digits = line.split(|b| *b == b';').next().unwrap_or(&[]);
+        let digits = digits.trim_ascii();
+        if digits.is_empty() || digits.len() > 16 || !digits.iter().all(u8::is_ascii_hexdigit) {
+            return Err(BsvError::msg("invalid chunk size"));
+        }
+        u64::from_str_radix(std::str::from_utf8(digits).unwrap_or("x"), 16)
+            .map_err(|_| BsvError::msg("invalid chunk size"))
+    }
+
+    async fn chunk_end(&mut self) -> Result<()> {
+        if !self.line().await?.is_empty() {
+            return Err(BsvError::msg("invalid chunk terminator"));
+        }
+        Ok(())
+    }
+
+    async fn trailers(&mut self) -> Result<()> {
+        let mut total = 0;
+        loop {
+            let line = self.line().await?;
+            if line.is_empty() {
+                return Ok(());
+            }
+            total += line.len();
+            if total > MAX_HEADER {
+                return Err(BsvError::msg("trailers too large"));
+            }
+        }
+    }
+
+    async fn send(&mut self, data: &[u8]) -> Result<()> {
+        timed(UPSTREAM_TIMEOUT, self.io.write_all(data)).await?;
+        timed(UPSTREAM_TIMEOUT, self.io.flush()).await
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    Length(u64),
+    Chunked { left: u64, done: bool },
+    Eof,
+}
+
+impl Framing {
+    const CHUNKED: Framing = Framing::Chunked {
+        left: 0,
+        done: false,
+    };
+}
+
+/// Next piece of a message body; empty at the clean end.
+async fn next_body<S: AsyncRead + AsyncWrite + Unpin>(
+    conn: &mut Conn<S>,
+    framing: &mut Framing,
+) -> Result<Vec<u8>> {
+    match framing {
+        // Close-delimited bodies often end without a TLS close_notify.
+        Framing::Eof => match conn.take(IO_CHUNK).await {
+            Err(BsvError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(Vec::new()),
+            other => other,
+        },
+        Framing::Length(left) => {
+            if *left == 0 {
+                return Ok(Vec::new());
+            }
+            let data = conn.take((*left).min(IO_CHUNK as u64) as usize).await?;
+            if data.is_empty() {
+                return Err(BsvError::msg("body truncated"));
+            }
+            *left -= data.len() as u64;
+            Ok(data)
+        }
+        Framing::Chunked { left, done } => {
+            if *done {
+                return Ok(Vec::new());
+            }
+            if *left == 0 {
+                *left = conn.chunk_size().await?;
+                if *left == 0 {
+                    conn.trailers().await?;
+                    *done = true;
+                    return Ok(Vec::new());
+                }
+            }
+            let data = conn.take((*left).min(IO_CHUNK as u64) as usize).await?;
+            if data.is_empty() {
+                return Err(BsvError::msg("body truncated"));
+            }
+            *left -= data.len() as u64;
+            if *left == 0 {
+                conn.chunk_end().await?;
+            }
+            Ok(data)
+        }
+    }
+}
+
+async fn handle_client(stream: UnixStream, state: Arc<ProxyState>) -> Result<()> {
+    let mut conn = Conn::new(stream, HEADER_TIMEOUT);
+    let head = timed(HEADER_TIMEOUT, conn.head())
+        .await?
+        .ok_or_else(|| BsvError::msg("connection closed before headers"))?;
+    let header_text = String::from_utf8_lossy(&head);
+    let mut parts = header_text
+        .split("\r\n")
+        .next()
+        .unwrap_or("")
+        .split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
     if !method.eq_ignore_ascii_case("CONNECT") {
-        write_plain(&mut stream, 405, "CONNECT required").await?;
-        return Ok(());
+        return write_plain(&mut conn.io, 405, "CONNECT required").await;
     }
     let (host, port) = split_host_port(target)?;
     if port != 443 {
         audit(
             &state,
             "deny",
-            serde_json::json!({"reason":"non-443","host":host,"port":port}),
+            json!({"reason":"non-443","host":host,"port":port}),
         )
         .await?;
-        write_plain(&mut stream, 403, "non-443 CONNECT denied").await?;
-        return Ok(());
+        return write_plain(&mut conn.io, 403, "non-443 CONNECT denied").await;
     }
+    if !conn.avail().is_empty() {
+        return Err(BsvError::msg("unexpected bytes after CONNECT"));
+    }
+    let mut stream = conn.io;
     stream
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await?;
-    if !leftover.is_empty() {
-        return Err(BsvError::msg("unexpected bytes after CONNECT"));
-    }
-
-    let server_cfg = state.ca.server_config(&host)?;
-    let acceptor = TlsAcceptor::from(server_cfg);
-    let mut tls = acceptor
-        .accept(stream)
-        .await
-        .map_err(|error| BsvError::msg(format!("client TLS: {error}")))?;
-
-    serve_http_connection(&mut tls, &state, &host).await
+    let acceptor = TlsAcceptor::from(state.ca.server_config(&host)?);
+    let tls = timed(HEADER_TIMEOUT, acceptor.accept(stream)).await?;
+    serve_http_connection(tls, &state, &host).await
 }
 
 /// Process every HTTP request on a (possibly reused keep-alive) connection,
-/// validating smuggling rules, Host header, path/method/org policy, and tripwire
-/// independently for each request.
-async fn serve_http_connection<S>(client: &mut S, state: &ProxyState, host: &str) -> Result<()>
+/// validating each one independently.
+async fn serve_http_connection<S>(client: S, state: &ProxyState, host: &str) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    loop {
-        if state.tripwire_hit.load(Ordering::SeqCst) {
-            break;
-        }
-        let Some((req_head, req_rest)) = read_headers_or_eof(client).await? else {
+    let mut conn = Conn::new(client, IDLE_TIMEOUT);
+    while !state.guard.is_cancelled() {
+        let Some(head) = conn.head().await? else {
             break;
         };
-        let parsed = match parse_request(&req_head, req_rest, client).await {
+        let parsed = match parse_request(&head, &mut conn).await {
             Ok(req) => req,
             Err(ParseReqError::Smuggling(reason)) => {
                 let _ = audit(
                     state,
                     "deny",
-                    serde_json::json!({
-                        "binary": state.binary,
-                        "host": host,
-                        "reason": "smuggling"
-                    }),
+                    json!({"binary": state.binary, "host": host, "reason": "smuggling"}),
                 )
                 .await;
-                let _ = write_plain(client, 400, reason).await;
+                let _ = write_plain(&mut conn.io, 400, reason).await;
+                break;
+            }
+            Err(ParseReqError::TooLarge) => {
+                let _ = audit(
+                    state,
+                    "deny",
+                    json!({"binary": state.binary, "host": host, "reason": "body-too-large"}),
+                )
+                .await;
+                let _ = write_plain(
+                    &mut conn.io,
+                    413,
+                    "REQUEST_TOO_LARGE: request body exceeds the 64 MiB inspection limit",
+                )
+                .await;
+                break;
+            }
+            Err(ParseReqError::Busy) => {
+                let _ = write_plain(
+                    &mut conn.io,
+                    503,
+                    "BUSY: too many large uploads in progress",
+                )
+                .await;
                 break;
             }
             Err(ParseReqError::Fatal(error)) => {
-                let _ = write_plain(client, 400, "malformed request").await;
+                let _ = write_plain(&mut conn.io, 400, "malformed request").await;
                 return Err(error);
             }
         };
-        let keep_alive = inspect_and_forward(client, state, host, parsed).await?;
-        if !keep_alive {
+        if !inspect_and_forward(&mut conn.io, state, host, parsed).await? {
             break;
         }
     }
-    let _ = client.shutdown().await;
+    let _ = timeout(Duration::from_secs(2), conn.io.shutdown()).await;
     Ok(())
 }
 
@@ -332,25 +529,32 @@ struct HttpRequest {
     version: u8,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    _budget: Vec<tokio::sync::SemaphorePermit<'static>>,
 }
 
 impl HttpRequest {
     fn wants_close(&self) -> bool {
-        if self.version == 0 {
-            return true;
-        }
-        self.headers.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case("connection")
-                && value
-                    .split(',')
-                    .any(|token| token.trim().eq_ignore_ascii_case("close"))
-        })
+        self.version == 0
+            || self.headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("connection")
+                    && value
+                        .split(',')
+                        .any(|token| token.trim().eq_ignore_ascii_case("close"))
+            })
     }
 }
 
 enum ParseReqError {
     Smuggling(&'static str),
+    TooLarge,
+    Busy,
     Fatal(BsvError),
+}
+
+impl From<BsvError> for ParseReqError {
+    fn from(error: BsvError) -> Self {
+        ParseReqError::Fatal(error)
+    }
 }
 
 fn validate_host_headers(
@@ -394,11 +598,91 @@ fn validate_host_headers(
     Ok(())
 }
 
+struct Target {
+    host: String,
+    /// Decoded path used for policy decisions.
+    path: String,
+    query: Option<String>,
+    /// Encoded target sent upstream.
+    wire: String,
+}
+
+enum Denial {
+    Path,
+    Org,
+    MethodOrPath(String),
+    Repo(String),
+}
+
+fn check_target(
+    state: &ProxyState,
+    host: &str,
+    method: &str,
+    raw: &str,
+) -> StdResult<Target, Denial> {
+    let profile = state.policy.profile_for_host(host);
+    let canonical = normalize_path_for_profile(profile, raw).ok_or(Denial::Path)?;
+    let (path, query) = match canonical.split_once('?') {
+        Some((p, q)) => (p.to_string(), Some(q.to_string())),
+        None => (canonical.clone(), None),
+    };
+    if let Some(org) = &state.org_policy {
+        if crate::policy::host_denied(org, host)
+            || !crate::policy::method_allowed_by_org(org, method)
+            || crate::policy::path_denied_by_org(org, &path)
+        {
+            return Err(Denial::Org);
+        }
+    }
+    if !state.policy.method_allowed_for(host, method)
+        || !state.policy.path_allowed_for(host, method, raw)
+    {
+        return Err(Denial::MethodOrPath(path));
+    }
+    if !state.policy.repo_path_allowed(host, &path) {
+        return Err(Denial::Repo(path));
+    }
+    Ok(Target {
+        host: host.to_string(),
+        wire: wire_target(profile, &canonical, raw),
+        path,
+        query,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn deny<S: AsyncWrite + Unpin>(
+    client: &mut S,
+    state: &ProxyState,
+    kind: &str,
+    reason: &str,
+    host: &str,
+    method: &str,
+    path: &str,
+    code: u16,
+    msg: &str,
+) -> Result<bool> {
+    audit(
+        state,
+        kind,
+        json!({
+            "binary": state.binary,
+            "host": host,
+            "method": method,
+            "path": path,
+            "reason": reason
+        }),
+    )
+    .await?;
+    write_plain(client, code, msg).await?;
+    Ok(false)
+}
+
 async fn inspect_and_forward<S>(
     client: &mut S,
     state: &ProxyState,
     host: &str,
-    req: HttpRequest,
+    mut req: HttpRequest,
 ) -> Result<bool>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -407,449 +691,767 @@ where
         write_plain(client, 403, "tripwire").await?;
         return Ok(false);
     }
-    let connect_host = normalize_host(host);
-    let client_wants_close = req.wants_close();
+    let host = normalize_host(host);
+    let close = req.wants_close();
+    let method = req.method.clone();
+    let presented = state.tokens.read().await.presented(&req);
 
-    // Detect phantom presence on raw headers + body before normalizing/rejecting so
-    // an unapproved host exfil attempt still fires the tripwire immediately.
-    let mut raw_probe = Vec::new();
-    raw_probe.extend_from_slice(req.path.as_bytes());
-    for (name, value) in &req.headers {
-        raw_probe.extend_from_slice(name.as_bytes());
-        raw_probe.extend_from_slice(value.as_bytes());
-    }
-    raw_probe.extend_from_slice(&req.body);
-    let phantom = state.tokens.read().await.phantom_present(&raw_probe);
-    let allowed_host = state.policy.host_allowed(&connect_host);
-
-    if !allowed_host {
-        if phantom {
-            tripwire(state, &connect_host, &req.method, &req.path).await?;
+    if !state.policy.host_allowed(&host) {
+        if !presented.is_empty() {
+            tripwire(state, &host, &method, &req.path).await?;
             write_plain(client, 403, "tripwire").await?;
+            state.guard.cancel();
             return Ok(false);
         }
-        audit(
+        return deny(
+            client,
             state,
             "deny",
-            serde_json::json!({
-                "binary": state.binary,
-                "host": connect_host,
-                "method": req.method,
-                "path": req.path,
-                "reason": "unapproved-host"
-            }),
+            "unapproved-host",
+            &host,
+            &method,
+            &req.path,
+            403,
+            "host denied",
         )
-        .await?;
-        write_plain(client, 403, "host denied").await?;
-        return Ok(false);
+        .await;
     }
-
-    if let Err(reason) = validate_host_headers(&req.headers, &connect_host) {
-        audit(
+    if let Err(reason) = validate_host_headers(&req.headers, &host) {
+        return deny(
+            client,
             state,
             "deny",
-            serde_json::json!({
-                "binary": state.binary,
-                "host": connect_host,
-                "method": req.method,
-                "path": req.path,
-                "reason": "host-mismatch"
-            }),
+            "host-mismatch",
+            &host,
+            &method,
+            &req.path,
+            403,
+            reason,
         )
-        .await?;
-        write_plain(client, 403, reason).await?;
-        return Ok(false);
+        .await;
     }
-
-    let Some(canonical_target) = normalize_path_for_profile(state.policy.profile, &req.path) else {
-        audit(
-            state,
-            "deny",
-            serde_json::json!({
-                "binary": state.binary,
-                "host": connect_host,
-                "method": req.method,
-                "path": req.path,
-                "reason": "method-or-path"
-            }),
-        )
-        .await?;
-        write_plain(client, 403, "invalid or encoded traversal path denied").await?;
-        return Ok(false);
-    };
-    let canonical_path_only = canonical_target
-        .split('?')
-        .next()
-        .unwrap_or(&canonical_target);
-
-    if let Some(org) = &state.org_policy {
-        if crate::policy::host_denied(org, &connect_host)
-            || !crate::policy::method_allowed_by_org(org, &req.method)
-            || crate::policy::path_denied_by_org(org, canonical_path_only)
-        {
-            audit(
+    let target = match check_target(state, &host, &method, &req.path) {
+        Ok(target) => target,
+        Err(Denial::Path) => {
+            return deny(
+                client,
+                state,
+                "deny",
+                "method-or-path",
+                &host,
+                &method,
+                &req.path,
+                403,
+                "invalid or encoded traversal path denied",
+            )
+            .await
+        }
+        Err(Denial::Org) => {
+            return deny(
+                client,
                 state,
                 "policy_violation",
-                serde_json::json!({
-                    "binary": state.binary,
-                    "host": connect_host,
-                    "method": req.method,
-                    "path": canonical_path_only,
-                    "reason": "org-policy"
-                }),
+                "org-policy",
+                &host,
+                &method,
+                &req.path,
+                403,
+                "org policy denied",
             )
-            .await?;
-            write_plain(client, 403, "org policy denied").await?;
-            return Ok(false);
+            .await
         }
-    }
+        Err(Denial::MethodOrPath(path)) => {
+            return deny(
+                client,
+                state,
+                "deny",
+                "method-or-path",
+                &host,
+                &method,
+                &path,
+                403,
+                "method or path denied",
+            )
+            .await
+        }
+        Err(Denial::Repo(path)) => {
+            return deny(
+                client,
+                state,
+                "deny",
+                "repo-scope",
+                &host,
+                &method,
+                &path,
+                403,
+                "repository outside GitHub App scope",
+            )
+            .await
+        }
+    };
 
-    if !state.policy.method_allowed(&req.method)
-        || !state.policy.path_allowed(&req.method, &canonical_target)
-    {
-        audit(
-            state,
-            "deny",
-            serde_json::json!({
-                "binary": state.binary,
-                "host": connect_host,
-                "method": req.method,
-                "path": canonical_path_only,
-                "reason": "method-or-path"
-            }),
-        )
-        .await?;
-        write_plain(client, 403, "method or path denied").await?;
-        return Ok(false);
-    }
-
-    if !state
-        .policy
-        .repo_path_allowed(&connect_host, canonical_path_only)
-    {
-        audit(
-            state,
-            "deny",
-            serde_json::json!({
-                "binary": state.binary,
-                "host": connect_host,
-                "method": req.method,
-                "path": canonical_path_only,
-                "reason": "repo-scope"
-            }),
-        )
-        .await?;
-        write_plain(client, 403, "repository outside GitHub App scope").await?;
-        return Ok(false);
-    }
-
-    if phantom && !state.policy.inject_for_host(&connect_host) {
-        tripwire(state, &connect_host, &req.method, canonical_path_only).await?;
+    if !presented.is_empty() && !state.policy.inject_for_host(&host) {
+        tripwire(state, &host, &method, &target.path).await?;
         write_plain(client, 403, "tripwire").await?;
+        state.guard.cancel();
         return Ok(false);
     }
 
-    // Refresh short-lived GitHub App token if nearing expiry (within 120s).
-    if let Some(refresh_lock) = &state.github_app_refresh {
-        let mut refresh = refresh_lock.lock().await;
-        if now_ts() + 120 >= refresh.expires_at {
-            if let Ok(minted) =
-                crate::github_app::mint_installation_token(&refresh.app, &state.origins).await
-            {
-                refresh.expires_at = minted.expires_at;
-                let mut tokens = state.tokens.write().await;
-                for secret in &mut tokens.secrets {
-                    if secret.phantom == refresh.phantom {
-                        secret.value = minted.token.clone();
+    refresh_github_app(state).await;
+
+    // Bind the presented credential to its one permitted slot.
+    let mut bound: Option<(usize, Placement)> = None;
+    if let Some(&idx) = presented.first() {
+        let verdict = {
+            let tokens = state.tokens.read().await;
+            let Some(secret) = tokens.secrets.get(idx) else {
+                return Err(BsvError::msg("session ended"));
+            };
+            if presented.len() > 1 {
+                Err(binding::Violation::Slot)
+            } else {
+                binding::locate(
+                    &secret.kind,
+                    &host,
+                    &method,
+                    &target.path,
+                    target.query.as_deref(),
+                    &req.headers,
+                    &secret.phantom,
+                )
+                .and_then(|placement| {
+                    // The phantom may appear in that slot and nowhere else.
+                    let mut rest = HttpRequest {
+                        method: String::new(),
+                        path: req.path.clone(),
+                        version: 1,
+                        headers: req.headers.clone(),
+                        body: std::mem::take(&mut req.body),
+                        _budget: Vec::new(),
+                    };
+                    match &placement {
+                        Placement::Header(i) => {
+                            rest.headers.remove(*i);
+                        }
+                        Placement::Query(name) => {
+                            rest.path =
+                                rest.path
+                                    .replacen(&format!("{name}={}", secret.phantom), "", 1);
+                        }
                     }
-                }
+                    let stray = !tokens.presented(&rest).is_empty();
+                    req.body = rest.body;
+                    if stray {
+                        Err(binding::Violation::Slot)
+                    } else {
+                        Ok(placement)
+                    }
+                })
+            }
+        };
+        match verdict {
+            Ok(placement) => bound = Some((idx, placement)),
+            Err(violation) => {
+                let msg = format!(
+                    "CREDENTIAL_BINDING: credential is not permitted here ({})",
+                    violation.reason()
+                );
+                return deny(
+                    client,
+                    state,
+                    "deny",
+                    violation.reason(),
+                    &host,
+                    &method,
+                    &target.path,
+                    403,
+                    &msg,
+                )
+                .await;
             }
         }
     }
 
-    // Forward the exact canonical path matched against policy, with stripped Range
-    // and Accept-Encoding: identity.
-    let mut raw = serialize_request(&req, &connect_host, &canonical_target);
-    if state.policy.inject_for_host(&connect_host) {
-        raw = state.tokens.read().await.swap_to_real(&raw);
-        audit(
-            state,
-            "inject",
-            serde_json::json!({
+    let mut target = target;
+    let mut visited = vec![(host.clone(), target.wire.clone())];
+    loop {
+        let raw = build_request(state, &req, &target, bound.as_ref()).await?;
+        if state.policy.inject_for_host(&target.host) {
+            let name = match &bound {
+                Some((idx, _)) => state
+                    .tokens
+                    .read()
+                    .await
+                    .secrets
+                    .get(*idx)
+                    .map(|s| s.name.clone()),
+                None => None,
+            };
+            let mut detail = json!({
                 "binary": state.binary,
-                "host": connect_host,
-                "method": req.method,
-                "path": canonical_path_only
-            }),
-        )
-        .await?;
-    }
+                "host": target.host,
+                "method": method,
+                "path": target.path,
+                "injected": bound.is_some()
+            });
+            if let Some(name) = name {
+                detail["name"] = json!(name);
+            }
+            audit(state, "inject", detail).await?;
+        }
+        let opened = open_upstream(state, &target.host, &raw).await;
+        drop(raw);
+        let (mut upstream, resp) = match opened {
+            Ok(pair) => pair,
+            Err(UpstreamError::Framing(reason)) => {
+                return deny(
+                    client,
+                    state,
+                    "deny",
+                    reason,
+                    &target.host,
+                    &method,
+                    &target.path,
+                    502,
+                    &format!("UPSTREAM_UNSCANNABLE: {reason}"),
+                )
+                .await
+            }
+            Err(UpstreamError::Io) => {
+                return deny(
+                    client,
+                    state,
+                    "deny",
+                    "upstream-error",
+                    &target.host,
+                    &method,
+                    &target.path,
+                    502,
+                    "UPSTREAM_ERROR: upstream connection failed",
+                )
+                .await
+            }
+        };
 
-    forward_and_scrub(client, state, &connect_host, &raw, client_wants_close).await
+        let matcher = state.tokens.read().await.matcher.clone();
+        if matcher.contains(&resp.raw_head) {
+            return block_reflection(
+                client,
+                state,
+                &target,
+                &method,
+                ScanVerdict::Reflected,
+                true,
+            )
+            .await;
+        }
+
+        if matches!(resp.code, 301 | 302 | 303 | 307 | 308) {
+            if let Some(location) = resp.header("location") {
+                let follow = matches!(method.as_str(), "GET" | "HEAD");
+                let next_method = if follow { method.as_str() } else { "GET" };
+                let next = resolve_redirect(&target, location).and_then(|(h, t)| {
+                    if !state.policy.host_allowed(&h) {
+                        return None;
+                    }
+                    check_target(state, &h, next_method, &t).ok()
+                });
+                let Some(next) = next else {
+                    return deny(
+                        client,
+                        state,
+                        "deny",
+                        "redirect-denied",
+                        &target.host,
+                        &method,
+                        &target.path,
+                        403,
+                        "REDIRECT_DENIED: redirect target is outside this session's allowlist",
+                    )
+                    .await;
+                };
+                if follow {
+                    let key = (next.host.clone(), next.wire.clone());
+                    if visited.contains(&key) {
+                        return deny(
+                            client,
+                            state,
+                            "deny",
+                            "redirect-loop",
+                            &next.host,
+                            &method,
+                            &next.path,
+                            508,
+                            "REDIRECT_LOOP: redirect returned to an already visited URL",
+                        )
+                        .await;
+                    }
+                    if visited.len() > MAX_REDIRECTS {
+                        return deny(
+                            client,
+                            state,
+                            "deny",
+                            "redirect-limit",
+                            &next.host,
+                            &method,
+                            &next.path,
+                            508,
+                            "REDIRECT_LIMIT: more than 10 redirects",
+                        )
+                        .await;
+                    }
+                    visited.push(key);
+                    if next.host != target.host {
+                        bound = None;
+                        req.headers.retain(|(n, _)| {
+                            matches!(
+                                n.to_ascii_lowercase().as_str(),
+                                "accept" | "accept-language" | "user-agent" | "cache-control"
+                            )
+                        });
+                    } else if let Some((idx, _)) = &bound {
+                        let tokens = state.tokens.read().await;
+                        let keep = tokens.secrets.get(*idx).is_some_and(|s| {
+                            binding::locate(
+                                &s.kind,
+                                &next.host,
+                                &method,
+                                &next.path,
+                                next.query.as_deref(),
+                                &req.headers,
+                                &s.phantom,
+                            )
+                            .is_ok()
+                        });
+                        if !keep {
+                            if let Some((_, Placement::Header(i))) = bound.take() {
+                                req.headers.remove(i);
+                            }
+                        }
+                    }
+                    req.body.clear();
+                    req.headers
+                        .retain(|(n, _)| !n.eq_ignore_ascii_case("content-length"));
+                    target = next;
+                    continue;
+                }
+            }
+        }
+        return relay(
+            client,
+            &mut upstream,
+            state,
+            &target,
+            &method,
+            resp,
+            matcher,
+            close,
+        )
+        .await;
+    }
 }
 
-async fn forward_and_scrub<S>(
-    client: &mut S,
+async fn refresh_github_app(state: &ProxyState) {
+    let Some(refresh_lock) = &state.github_app_refresh else {
+        return;
+    };
+    let mut refresh = refresh_lock.lock().await;
+    if now_ts() + 120 >= refresh.expires_at {
+        if let Ok(minted) =
+            crate::github_app::mint_installation_token(&refresh.app, &state.origins).await
+        {
+            refresh.expires_at = minted.expires_at;
+            state
+                .tokens
+                .write()
+                .await
+                .rotate(&refresh.phantom, minted.token);
+        }
+    }
+}
+
+/// Resolve a `Location` value to `(host, request-target)`. Only HTTPS on 443.
+fn resolve_redirect(from: &Target, location: &str) -> Option<(String, String)> {
+    let location = location.trim().split('#').next().unwrap_or("");
+    if location.is_empty()
+        || location
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'\\')
+    {
+        return None;
+    }
+    let lower = location.to_ascii_lowercase();
+    let absolute = if lower.starts_with("https://") {
+        Some(&location[8..])
+    } else {
+        location.strip_prefix("//")
+    };
+    if let Some(rest) = absolute {
+        let split = rest.find(['/', '?']).unwrap_or(rest.len());
+        let (authority, tail) = rest.split_at(split);
+        if authority.contains('@') || authority.is_empty() {
+            return None;
+        }
+        let host = match authority.rsplit_once(':') {
+            Some((h, "443")) => h,
+            Some(_) => return None,
+            None => authority,
+        };
+        let target = if tail.starts_with('/') {
+            tail.to_string()
+        } else {
+            format!("/{tail}")
+        };
+        return Some((normalize_host(host), target));
+    }
+    let base = from.wire.split('?').next().unwrap_or("/");
+    if location.starts_with('/') {
+        return Some((from.host.clone(), location.to_string()));
+    }
+    if location.starts_with('?') {
+        return Some((from.host.clone(), format!("{base}{location}")));
+    }
+    let first = location.split(['/', '?']).next().unwrap_or("");
+    if first.contains(':') {
+        return None; // any other scheme
+    }
+    let dir = &base[..base.rfind('/').map(|i| i + 1).unwrap_or(1)];
+    let (rel, query) = match location.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (location, None),
+    };
+    let joined = format!("{dir}{rel}");
+    let mut parts: Vec<&str> = Vec::new();
+    let segs: Vec<&str> = joined.split('/').skip(1).collect();
+    for (i, seg) in segs.iter().enumerate() {
+        match *seg {
+            ".." => {
+                parts.pop();
+            }
+            "." => {}
+            other => {
+                parts.push(other);
+                continue;
+            }
+        }
+        if i + 1 == segs.len() {
+            parts.push("");
+        }
+    }
+    let mut target = format!("/{}", parts.join("/"));
+    if let Some(q) = query {
+        target.push('?');
+        target.push_str(q);
+    }
+    Some((from.host.clone(), target))
+}
+
+trait Upstream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Upstream for T {}
+
+enum UpstreamError {
+    Io,
+    Framing(&'static str),
+}
+
+impl From<BsvError> for UpstreamError {
+    fn from(_: BsvError) -> Self {
+        UpstreamError::Io
+    }
+}
+
+struct UpstreamHead {
+    code: u16,
+    reason: String,
+    headers: Vec<(String, Vec<u8>)>,
+    raw_head: Vec<u8>,
+    framing: Framing,
+    length: Option<u64>,
+}
+
+impl UpstreamHead {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .and_then(|(_, v)| std::str::from_utf8(v).ok())
+    }
+}
+
+type UpstreamConn = Conn<Box<dyn Upstream>>;
+
+async fn open_upstream(
     state: &ProxyState,
     host: &str,
     request: &[u8],
-    client_wants_close: bool,
-) -> Result<bool>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    if let Some(addr) = state.origins.lookup(host).await {
-        let mut tcp = TcpStream::connect(addr).await?;
-        tcp.write_all(request).await?;
-        tcp.flush().await?;
-        return relay_and_scrub_response(&mut tcp, client, state, host, client_wants_close).await;
+) -> StdResult<(UpstreamConn, UpstreamHead), UpstreamError> {
+    let io: Box<dyn Upstream> = if let Some(addr) = state.origins.lookup(host).await {
+        Box::new(timed(CONNECT_TIMEOUT, TcpStream::connect(addr)).await?)
+    } else {
+        let tcp = timed(CONNECT_TIMEOUT, TcpStream::connect((host, 443))).await?;
+        let _ = tcp.set_nodelay(true);
+        let name = rustls::pki_types::ServerName::try_from(host.to_string())
+            .map_err(|_| UpstreamError::Io)?;
+        let connector = TlsConnector::from(ca::client_config()?);
+        Box::new(timed(CONNECT_TIMEOUT, connector.connect(name, tcp)).await?)
+    };
+    let mut conn = Conn::new(io, UPSTREAM_TIMEOUT);
+    conn.send(request).await?;
+    for _ in 0..8 {
+        let head = conn.head().await?.ok_or(UpstreamError::Io)?;
+        let parsed = parse_response(head)?;
+        if parsed.code == 101 {
+            return Err(UpstreamError::Framing("upgrade-unsupported"));
+        }
+        if parsed.code >= 200 {
+            return Ok((conn, parsed));
+        }
     }
-    let tcp = TcpStream::connect((host, 443)).await?;
-    let connector = TlsConnector::from(ca::client_config()?);
-    let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
-        .map_err(|_| BsvError::msg("invalid upstream host"))?;
-    let mut tls = connector
-        .connect(server_name, tcp)
-        .await
-        .map_err(|error| BsvError::msg(format!("upstream TLS: {error}")))?;
-    tls.write_all(request).await?;
-    tls.flush().await?;
-    relay_and_scrub_response(&mut tls, client, state, host, client_wants_close).await
+    Err(UpstreamError::Framing("bad-upstream-framing"))
 }
 
-async fn relay_and_scrub_response<U, C>(
-    upstream: &mut U,
-    client: &mut C,
+fn parse_response(raw_head: Vec<u8>) -> StdResult<UpstreamHead, UpstreamError> {
+    const BAD: UpstreamError = UpstreamError::Framing("bad-upstream-framing");
+    let mut slots = [httparse::EMPTY_HEADER; MAX_HEADERS];
+    let mut resp = httparse::Response::new(&mut slots);
+    match resp.parse(&raw_head) {
+        Ok(status) if status.is_complete() => {}
+        _ => return Err(BAD),
+    }
+    let code = resp.code.ok_or(BAD)?;
+    let reason = resp.reason.unwrap_or("").to_string();
+    let mut headers = Vec::new();
+    let mut length: Option<u64> = None;
+    let mut chunked = false;
+    for h in resp.headers.iter() {
+        let name = h.name.to_ascii_lowercase();
+        let value = String::from_utf8_lossy(h.value);
+        let value = value.trim();
+        match name.as_str() {
+            "content-encoding" => {
+                if value
+                    .split(',')
+                    .map(str::trim)
+                    .any(|e| !e.is_empty() && !e.eq_ignore_ascii_case("identity"))
+                {
+                    return Err(UpstreamError::Framing("compressed-response"));
+                }
+            }
+            "transfer-encoding" => {
+                if chunked || !value.eq_ignore_ascii_case("chunked") {
+                    return Err(BAD);
+                }
+                chunked = true;
+            }
+            "content-length" => {
+                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(BAD);
+                }
+                let n: u64 = value.parse().map_err(|_| BAD)?;
+                if length.is_some_and(|prev| prev != n) {
+                    return Err(BAD);
+                }
+                length = Some(n);
+            }
+            "connection" | "keep-alive" | "proxy-connection" | "upgrade" | "trailer" => {}
+            _ => headers.push((h.name.to_string(), h.value.to_vec())),
+        }
+    }
+    let framing = match (chunked, length) {
+        (true, Some(_)) => return Err(BAD),
+        (true, None) => Framing::CHUNKED,
+        (false, Some(n)) => Framing::Length(n),
+        (false, None) => Framing::Eof,
+    };
+    Ok(UpstreamHead {
+        code,
+        reason,
+        headers,
+        raw_head,
+        framing,
+        length,
+    })
+}
+
+/// Response-reflection policy: nothing from the offending response is
+/// forwarded once a secret is found. Before headers go out the client gets a
+/// 502; afterwards the connection is cut without a terminator.
+async fn block_reflection<S: AsyncWrite + Unpin>(
+    client: &mut S,
     state: &ProxyState,
-    host: &str,
-    client_wants_close: bool,
-) -> Result<bool>
-where
-    U: AsyncRead + Unpin,
-    C: AsyncWrite + Unpin,
-{
-    let (head_bytes, leftover) = read_headers(upstream).await?;
-    let mut headers_buf = [httparse::EMPTY_HEADER; 64];
-    let mut resp = httparse::Response::new(&mut headers_buf);
-    let parsed = resp
-        .parse(&head_bytes)
-        .map_err(|error| BsvError::msg(format!("upstream http parse: {error}")))?;
-    if !parsed.is_complete() {
-        return Err(BsvError::msg("incomplete upstream response headers"));
+    target: &Target,
+    method: &str,
+    verdict: ScanVerdict,
+    can_reply: bool,
+) -> Result<bool> {
+    let (reason, msg) = match verdict {
+        ScanVerdict::Reflected => (
+            "reflected-secret",
+            "REFLECTED_SECRET: response blocked because it contained a protected credential [BSV-REDACTED]",
+        ),
+        ScanVerdict::Unscannable => (
+            "unscannable-response",
+            "UPSTREAM_UNSCANNABLE: response could not be inspected safely",
+        ),
+    };
+    audit(
+        state,
+        "deny",
+        json!({
+            "binary": state.binary,
+            "host": target.host,
+            "method": method,
+            "path": target.path,
+            "reason": reason
+        }),
+    )
+    .await?;
+    if can_reply {
+        write_plain(client, 502, msg).await?;
+        return Ok(false);
+    }
+    Err(BsvError::msg(reason))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn relay<S: AsyncWrite + Unpin>(
+    client: &mut S,
+    upstream: &mut UpstreamConn,
+    state: &ProxyState,
+    target: &Target,
+    method: &str,
+    resp: UpstreamHead,
+    matcher: Arc<SecretMatcher>,
+    close: bool,
+) -> Result<bool> {
+    let mut framing = resp.framing;
+    let mut head = format!("HTTP/1.1 {} {}\r\n", resp.code, resp.reason).into_bytes();
+    for (name, value) in &resp.headers {
+        head.extend_from_slice(name.as_bytes());
+        head.extend_from_slice(b": ");
+        head.extend_from_slice(value);
+        head.extend_from_slice(b"\r\n");
+    }
+    let conn_line = |close: bool| {
+        if close {
+            "Connection: close\r\n\r\n"
+        } else {
+            "Connection: keep-alive\r\n\r\n"
+        }
+    };
+
+    if method == "HEAD" || resp.code == 204 || resp.code == 304 {
+        if let (Some(n), true) = (resp.length, resp.code != 204) {
+            head.extend_from_slice(format!("Content-Length: {n}\r\n").as_bytes());
+        }
+        head.extend_from_slice(conn_line(close).as_bytes());
+        send(client, &head).await?;
+        return Ok(!close);
     }
 
-    let code = resp.code.unwrap_or(502);
-    let reason = resp.reason.unwrap_or("OK");
-    let mut is_chunked = false;
-    let mut content_length: Option<usize> = None;
-    let mut scrubbed_headers: Vec<(String, String)> = Vec::new();
+    let mut scanner = StreamScrubber::with_matcher(matcher);
+    let mut ready = Vec::new();
+    let mut finished = false;
+    if matches!(framing, Framing::Length(_)) {
+        let mut read = 0;
+        while read < PRESCAN {
+            let data = match next_body(upstream, &mut framing).await {
+                Ok(data) => data,
+                Err(_) => {
+                    return deny(
+                        client,
+                        state,
+                        "deny",
+                        "upstream-error",
+                        &target.host,
+                        method,
+                        &target.path,
+                        502,
+                        "UPSTREAM_ERROR: upstream response was cut short",
+                    )
+                    .await
+                }
+            };
+            if data.is_empty() {
+                finished = true;
+                ready.extend(scanner.finish());
+                break;
+            }
+            read += data.len();
+            match scanner.push(&data) {
+                Ok(clean) => ready.extend(clean),
+                Err(v) => return block_reflection(client, state, target, method, v, true).await,
+            }
+        }
+    }
 
-    for header in resp.headers.iter() {
-        let name = header.name.to_string();
-        let raw_value = String::from_utf8_lossy(header.value);
-        if name.eq_ignore_ascii_case("content-encoding") {
-            let disallowed = raw_value.split(',').any(|enc| {
-                let enc = enc.trim();
-                !enc.is_empty() && !enc.eq_ignore_ascii_case("identity")
-            });
-            if disallowed {
+    let close = close || framing == Framing::Eof;
+    match resp.length {
+        Some(n) => head.extend_from_slice(format!("Content-Length: {n}\r\n").as_bytes()),
+        None => head.extend_from_slice(b"Transfer-Encoding: chunked\r\n"),
+    }
+    head.extend_from_slice(conn_line(close).as_bytes());
+    let chunked = resp.length.is_none();
+    if !chunked {
+        head.extend_from_slice(&ready);
+        ready.clear();
+    }
+    send(client, &head).await?;
+
+    loop {
+        if !ready.is_empty() {
+            if chunked {
+                let mut frame = format!("{:x}\r\n", ready.len()).into_bytes();
+                frame.extend_from_slice(&ready);
+                frame.extend_from_slice(b"\r\n");
+                send(client, &frame).await?;
+            } else {
+                send(client, &ready).await?;
+            }
+        }
+        if finished {
+            break;
+        }
+        let data = match next_body(upstream, &mut framing).await {
+            Ok(data) => data,
+            Err(error) => {
                 let _ = audit(
                     state,
                     "deny",
-                    serde_json::json!({
-                        "binary": state.binary,
-                        "host": host,
-                        "reason": "compressed-response"
-                    }),
+                    json!({"binary": state.binary, "host": target.host, "method": method, "path": target.path, "reason": "upstream-error"}),
                 )
                 .await;
-                write_plain(client, 502, "compressed upstream response blocked").await?;
-                return Ok(false);
-            }
-            continue;
-        }
-        if name.eq_ignore_ascii_case("transfer-encoding") {
-            if raw_value.to_ascii_lowercase().contains("chunked") {
-                is_chunked = true;
-            }
-            continue;
-        }
-        if name.eq_ignore_ascii_case("content-length") {
-            content_length = raw_value.trim().parse::<usize>().ok();
-            continue;
-        }
-        if name.eq_ignore_ascii_case("connection") {
-            continue;
-        }
-        let tokens = state.tokens.read().await;
-        let clean_name = String::from_utf8_lossy(&tokens.scrub_real(name.as_bytes())).into_owned();
-        let clean_val = String::from_utf8_lossy(&tokens.scrub_real(header.value)).into_owned();
-        scrubbed_headers.push((clean_name, clean_val));
-    }
-
-    let clean_reason = {
-        let tokens = state.tokens.read().await;
-        String::from_utf8_lossy(&tokens.scrub_real(reason.as_bytes())).into_owned()
-    };
-    let conn_header = if client_wants_close {
-        "close"
-    } else {
-        "keep-alive"
-    };
-
-    if is_chunked {
-        let mut out_head = format!("HTTP/1.1 {code} {clean_reason}\r\n");
-        for (name, value) in &scrubbed_headers {
-            out_head.push_str(&format!("{name}: {value}\r\n"));
-        }
-        out_head.push_str("Transfer-Encoding: chunked\r\n");
-        out_head.push_str(&format!("Connection: {conn_header}\r\n\r\n"));
-        client.write_all(out_head.as_bytes()).await?;
-        client.flush().await?;
-
-        let scrubber = state.tokens.read().await.stream_scrubber();
-        let complete = stream_scrub_chunked(upstream, leftover, client, scrubber).await?;
-        return Ok(complete && !client_wants_close);
-    }
-
-    // Non-chunked response: read up to Content-Length (or EOF), scrub, and emit exact Content-Length.
-    let mut body = leftover;
-    let limit = content_length.unwrap_or(MAX_BODY).min(MAX_BODY);
-    let mut tmp = [0u8; 8192];
-    while body.len() < limit {
-        let want = (limit - body.len()).min(tmp.len());
-        let n = upstream.read(&mut tmp[..want]).await?;
-        if n == 0 {
-            break;
-        }
-        body.extend_from_slice(&tmp[..n]);
-    }
-    let scrubbed_body = state.tokens.read().await.scrub_real(&body);
-
-    let mut out_head = format!("HTTP/1.1 {code} {clean_reason}\r\n");
-    for (name, value) in &scrubbed_headers {
-        out_head.push_str(&format!("{name}: {value}\r\n"));
-    }
-    out_head.push_str(&format!("Content-Length: {}\r\n", scrubbed_body.len()));
-    out_head.push_str(&format!("Connection: {conn_header}\r\n\r\n"));
-    client.write_all(out_head.as_bytes()).await?;
-    client.write_all(&scrubbed_body).await?;
-    client.flush().await?;
-    Ok(!client_wants_close)
-}
-
-async fn write_http_chunk<C: AsyncWrite + Unpin>(client: &mut C, data: &[u8]) -> Result<()> {
-    if data.is_empty() {
-        return Ok(());
-    }
-    client
-        .write_all(format!("{:x}\r\n", data.len()).as_bytes())
-        .await?;
-    client.write_all(data).await?;
-    client.write_all(b"\r\n").await?;
-    client.flush().await?;
-    Ok(())
-}
-
-/// Incrementally decode upstream HTTP chunked framing, scrub payload bytes through
-/// `StreamScrubber` (holding back only trailing partial secret prefixes), and flush
-/// valid chunks immediately to `client`. Returns `Ok(true)` if upstream terminated
-/// cleanly with `0\r\n\r\n`, or `Ok(false)` if upstream dropped mid-stream.
-async fn stream_scrub_chunked<U, C>(
-    upstream: &mut U,
-    mut buf: Vec<u8>,
-    client: &mut C,
-    mut scrubber: StreamScrubber,
-) -> Result<bool>
-where
-    U: AsyncRead + Unpin,
-    C: AsyncWrite + Unpin,
-{
-    let mut total_bytes = 0usize;
-    let mut clean_eof = false;
-
-    'chunks: loop {
-        // Read chunk-size line terminated by CRLF
-        let line_pos = loop {
-            if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
-                break pos;
-            }
-            let mut tmp = [0u8; 4096];
-            let n = upstream.read(&mut tmp).await?;
-            if n == 0 {
-                break 'chunks;
-            }
-            buf.extend_from_slice(&tmp[..n]);
-            if buf.len() > MAX_HEADER {
-                break 'chunks;
+                return Err(error);
             }
         };
-        let size_line = String::from_utf8_lossy(&buf[..line_pos]).into_owned();
-        buf.drain(..line_pos + 2);
-        let Ok(mut remaining) =
-            usize::from_str_radix(size_line.split(';').next().unwrap_or("").trim(), 16)
-        else {
-            break 'chunks;
+        if data.is_empty() {
+            finished = true;
+            ready = scanner.finish();
+            continue;
+        }
+        ready = match scanner.push(&data) {
+            Ok(clean) => clean,
+            Err(v) => return block_reflection(client, state, target, method, v, false).await,
         };
-
-        if remaining == 0 {
-            clean_eof = true;
-            break 'chunks;
-        }
-
-        // Stream chunk payload bytes into scrubber immediately as they arrive
-        while remaining > 0 {
-            if buf.is_empty() {
-                let mut tmp = [0u8; 8192];
-                let n = upstream.read(&mut tmp).await?;
-                if n == 0 {
-                    break 'chunks;
-                }
-                buf.extend_from_slice(&tmp[..n]);
-            }
-            let take = remaining.min(buf.len());
-            let scrubbed = scrubber.push(&buf[..take]);
-            buf.drain(..take);
-            remaining -= take;
-            total_bytes += take;
-            write_http_chunk(client, &scrubbed).await?;
-            if total_bytes > MAX_BODY {
-                break 'chunks;
-            }
-        }
-
-        // Consume trailing CRLF after chunk payload
-        while buf.len() < 2 {
-            let mut tmp = [0u8; 2];
-            let n = upstream.read(&mut tmp).await?;
-            if n == 0 {
-                break 'chunks;
-            }
-            buf.extend_from_slice(&tmp[..n]);
-        }
-        if buf.starts_with(b"\r\n") {
-            buf.drain(..2);
-        } else {
-            break 'chunks;
-        }
     }
-
-    let tail = scrubber.finish();
-    write_http_chunk(client, &tail).await?;
-    if clean_eof {
-        client.write_all(b"0\r\n\r\n").await?;
-        client.flush().await?;
+    if chunked {
+        send(client, b"0\r\n\r\n").await?;
     }
-    Ok(clean_eof)
+    Ok(!close)
+}
+
+async fn send<S: AsyncWrite + Unpin>(client: &mut S, data: &[u8]) -> Result<()> {
+    timed(UPSTREAM_TIMEOUT, client.write_all(data)).await?;
+    timed(UPSTREAM_TIMEOUT, client.flush()).await
 }
 
 async fn tripwire(state: &ProxyState, host: &str, method: &str, path: &str) -> Result<()> {
     state.tripwire_hit.store(true, Ordering::SeqCst);
-    close_proxy_socket(state);
-    audit(
+    let _ = std::fs::remove_file(&state.proxy_sock);
+    let logged = audit(
         state,
         "tripwire",
-        serde_json::json!({
+        json!({
             "binary": state.binary,
             "host": host,
             "method": method,
@@ -857,14 +1459,15 @@ async fn tripwire(state: &ProxyState, host: &str, method: &str, path: &str) -> R
             "ts": now_ts()
         }),
     )
-    .await?;
-    {
-        let audit = state.audit.lock().await;
-        if let Ok(cp) = audit.checkpoint(&state.vault_id) {
-            crate::siem::current().emit_checkpoint(&cp);
-        }
+    .await;
+    if let Err(error) = logged {
+        state.guard.cancel();
+        return Err(error);
     }
-    state.tripwire.notify_one();
+    let audit = state.audit.lock().await;
+    if let Ok(cp) = audit.checkpoint(&state.vault_id) {
+        crate::siem::current().emit_checkpoint(&cp);
+    }
     Ok(())
 }
 
@@ -874,11 +1477,10 @@ async fn audit(state: &ProxyState, kind: &str, detail: serde_json::Value) -> Res
     {
         let tokens = state.tokens.read().await;
         scrub_secret_values(&mut detail, &tokens.secrets);
+        scrub_encoded(&mut detail, &tokens.matcher);
     }
     let detail = crate::audit::safe_detail(&detail)?;
-    let audit = state.audit.lock().await;
-    audit.append(kind, &detail)?;
-    drop(audit);
+    state.audit.lock().await.append(kind, &detail)?;
     let alert_kind =
         if kind == "deny" && detail.get("reason").and_then(|v| v.as_str()) == Some("DENIED_PEER") {
             "peer_denied"
@@ -887,26 +1489,34 @@ async fn audit(state: &ProxyState, kind: &str, detail: serde_json::Value) -> Res
         };
     siem.emit(alert_kind, &detail);
     if let Some(tx) = &state.events {
-        let _ = tx.send(serde_json::json!({
-            "event": kind,
-            "detail": detail
-        }));
+        let _ = tx.try_send(json!({ "event": kind, "detail": detail }));
     }
     Ok(())
+}
+
+fn scrub_encoded(value: &mut serde_json::Value, matcher: &SecretMatcher) {
+    if let serde_json::Value::Object(items) = value {
+        for item in items.values_mut() {
+            if let serde_json::Value::String(text) = item {
+                if matcher.contains(text.as_bytes()) {
+                    *text = "[BSV-REDACTED]".into();
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn scrub_secret_values(value: &mut serde_json::Value, secrets: &[UnlockedSecret]) {
     match value {
         serde_json::Value::String(text) => {
-            let mut clean = Zeroizing::new(std::mem::take(text));
             for secret in secrets {
                 for needle in [secret.value.as_str(), secret.phantom.as_str()] {
-                    if !needle.is_empty() {
-                        clean = Zeroizing::new(clean.replace(needle, "[BSV-REDACTED]"));
+                    if !needle.is_empty() && contains_token(text.as_bytes(), needle) {
+                        let clean = Zeroizing::new(std::mem::take(text));
+                        *text = clean.replace(needle, "[BSV-REDACTED]");
                     }
                 }
             }
-            *text = std::mem::take(&mut *clean);
         }
         serde_json::Value::Array(items) => {
             for item in items {
@@ -940,200 +1550,215 @@ fn split_host_port(target: &str) -> Result<(String, u16)> {
     }
 }
 
-async fn read_headers<S: AsyncRead + Unpin>(stream: &mut S) -> Result<(Vec<u8>, Vec<u8>)> {
-    match read_headers_or_eof(stream).await? {
-        Some(pair) => Ok(pair),
-        None => Err(BsvError::msg("connection closed before headers")),
+fn reserve(
+    budget: &mut Vec<tokio::sync::SemaphorePermit<'static>>,
+    have: &mut usize,
+    need: usize,
+) -> StdResult<(), ParseReqError> {
+    if need > MAX_REQUEST_BODY {
+        return Err(ParseReqError::TooLarge);
     }
+    if need > *have {
+        let kib = (need - *have).div_ceil(1024).max(256);
+        let permit = REQUEST_BUDGET
+            .try_acquire_many(kib as u32)
+            .map_err(|_| ParseReqError::Busy)?;
+        budget.push(permit);
+        *have += kib * 1024;
+    }
+    Ok(())
 }
 
-async fn read_headers_or_eof<S: AsyncRead + Unpin>(
-    stream: &mut S,
-) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
-    let mut buf = Vec::new();
-    let mut byte = [0u8; 1];
-    loop {
-        let n = stream.read(&mut byte).await?;
-        if n == 0 {
-            if buf.is_empty() {
-                return Ok(None);
-            }
-            return Err(BsvError::msg("connection closed mid-headers"));
-        }
-        buf.push(byte[0]);
-        if buf.len() > MAX_HEADER {
-            return Err(BsvError::msg("headers too large"));
-        }
-        if buf.ends_with(b"\r\n\r\n") {
-            return Ok(Some((buf, Vec::new())));
-        }
-    }
-}
-
-async fn parse_request<S: AsyncRead + Unpin>(
+async fn parse_request<S: AsyncRead + AsyncWrite + Unpin>(
     head: &[u8],
-    mut rest: Vec<u8>,
-    stream: &mut S,
-) -> std::result::Result<HttpRequest, ParseReqError> {
-    let mut headers = [httparse::EMPTY_HEADER; 64];
+    conn: &mut Conn<S>,
+) -> StdResult<HttpRequest, ParseReqError> {
+    let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
     let mut req = httparse::Request::new(&mut headers);
     let status = req
         .parse(head)
-        .map_err(|error| ParseReqError::Fatal(BsvError::msg(format!("http parse: {error}"))))?;
+        .map_err(|error| BsvError::msg(format!("http parse: {error}")))?;
     if !status.is_complete() {
-        return Err(ParseReqError::Fatal(BsvError::msg(
-            "incomplete request headers",
-        )));
+        return Err(BsvError::msg("incomplete request headers").into());
     }
     let method = req.method.unwrap_or("GET").to_string();
     let path = req.path.unwrap_or("/").to_string();
     let version = req.version.unwrap_or(1);
     let mut collected = Vec::new();
-    let mut content_length: Option<usize> = None;
-    let mut saw_content_length = false;
-    let mut saw_transfer_encoding = false;
+    let mut content_length: Option<u64> = None;
     let mut chunked = false;
+    let mut expect_continue = false;
     for header in req.headers.iter() {
         let name = header.name.to_string();
         let value = String::from_utf8_lossy(header.value).into_owned();
         if name.eq_ignore_ascii_case("content-length") {
-            saw_content_length = true;
             let trimmed = value.trim();
             if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(ParseReqError::Smuggling("invalid Content-Length"));
             }
             let parsed = trimmed
-                .parse::<usize>()
+                .parse::<u64>()
                 .map_err(|_| ParseReqError::Smuggling("invalid Content-Length"))?;
-            if let Some(prev) = content_length {
-                if prev != parsed {
-                    return Err(ParseReqError::Smuggling(
-                        "conflicting Content-Length headers",
-                    ));
-                }
+            if content_length.is_some_and(|prev| prev != parsed) {
+                return Err(ParseReqError::Smuggling(
+                    "conflicting Content-Length headers",
+                ));
             }
             content_length = Some(parsed);
-        }
-        if name.eq_ignore_ascii_case("transfer-encoding") {
-            saw_transfer_encoding = true;
-            let lower = value.trim().to_ascii_lowercase();
-            if lower == "chunked" {
-                chunked = true;
-            } else {
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            if chunked || !value.trim().eq_ignore_ascii_case("chunked") {
                 return Err(ParseReqError::Smuggling("unsupported Transfer-Encoding"));
             }
+            chunked = true;
+        } else if name.eq_ignore_ascii_case("expect") {
+            expect_continue = value.trim().eq_ignore_ascii_case("100-continue");
         }
         collected.push((name, value));
     }
-    if saw_content_length && saw_transfer_encoding {
+    if content_length.is_some() && chunked {
         return Err(ParseReqError::Smuggling(
             "Content-Length and Transfer-Encoding both present",
         ));
     }
-    let body = if chunked {
-        read_chunked(stream, rest)
-            .await
-            .map_err(ParseReqError::Fatal)?
-    } else if let Some(len) = content_length {
-        if len > MAX_BODY {
-            return Err(ParseReqError::Fatal(BsvError::msg(
-                "request body too large",
-            )));
-        }
-        while rest.len() < len {
-            let mut buf = vec![0u8; (len - rest.len()).min(8192)];
-            let n = stream
-                .read(&mut buf)
-                .await
-                .map_err(|e| ParseReqError::Fatal(e.into()))?;
-            if n == 0 {
-                break;
-            }
-            rest.extend_from_slice(&buf[..n]);
-        }
-        rest.truncate(len);
-        rest
+    let mut budget = Vec::new();
+    let mut have = 0;
+    let mut framing = if chunked {
+        Framing::CHUNKED
     } else {
-        Vec::new()
+        let len = content_length.unwrap_or(0);
+        reserve(
+            &mut budget,
+            &mut have,
+            usize::try_from(len).unwrap_or(usize::MAX),
+        )?;
+        Framing::Length(len)
     };
+    if expect_continue && framing != Framing::Length(0) {
+        conn.send(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+    }
+    let mut body = Vec::new();
+    loop {
+        if let Framing::Chunked { left, .. } = &mut framing {
+            if *left == 0 {
+                *left = conn.chunk_size().await?;
+                if *left == 0 {
+                    conn.trailers().await?;
+                    break;
+                }
+                let need = body
+                    .len()
+                    .saturating_add(usize::try_from(*left).unwrap_or(usize::MAX));
+                reserve(&mut budget, &mut have, need)?;
+            }
+        }
+        let data = next_body(conn, &mut framing).await?;
+        if data.is_empty() {
+            break;
+        }
+        body.extend_from_slice(&data);
+    }
     Ok(HttpRequest {
         method,
         path,
         version,
         headers: collected,
         body,
+        _budget: budget,
     })
 }
 
-async fn read_chunked<S: AsyncRead + Unpin>(stream: &mut S, mut buf: Vec<u8>) -> Result<Vec<u8>> {
-    let mut body = Vec::new();
-    loop {
-        while !buf.windows(2).any(|w| w == b"\r\n") {
-            let mut byte = [0u8; 1];
-            let n = stream.read(&mut byte).await?;
-            if n == 0 {
-                return Err(BsvError::msg("chunked body truncated"));
-            }
-            buf.push(byte[0]);
-            if buf.len() > MAX_BODY {
-                return Err(BsvError::msg("chunked body too large"));
-            }
-        }
-        let pos = buf.windows(2).position(|w| w == b"\r\n").unwrap_or(0);
-        let line = String::from_utf8_lossy(&buf[..pos]).into_owned();
-        buf.drain(..pos + 2);
-        let size = usize::from_str_radix(line.split(';').next().unwrap_or("0").trim(), 16)
-            .map_err(|_| BsvError::msg("invalid chunk size"))?;
-        if size == 0 {
-            break;
-        }
-        while buf.len() < size + 2 {
-            let mut tmp = vec![0u8; (size + 2 - buf.len()).min(8192)];
-            let n = stream.read(&mut tmp).await?;
-            if n == 0 {
-                return Err(BsvError::msg("chunk truncated"));
-            }
-            buf.extend_from_slice(&tmp[..n]);
-        }
-        body.extend_from_slice(&buf[..size]);
-        buf.drain(..size + 2);
-        if body.len() > MAX_BODY {
-            return Err(BsvError::msg("chunked body too large"));
-        }
+async fn build_request(
+    state: &ProxyState,
+    req: &HttpRequest,
+    target: &Target,
+    bound: Option<&(usize, Placement)>,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let tokens = state.tokens.read().await;
+    let cred = match bound {
+        Some((idx, placement)) => Some((
+            tokens
+                .secrets
+                .get(*idx)
+                .ok_or_else(|| BsvError::msg("session ended"))?,
+            placement,
+        )),
+        None => None,
+    };
+    let mut wire = Zeroizing::new(target.wire.clone());
+    if let Some((secret, Placement::Query(name))) = cred {
+        let (path, query) = target.wire.split_once('?').unwrap_or((&target.wire, ""));
+        let pairs: Vec<String> = query
+            .split('&')
+            .map(|pair| {
+                if pair.split_once('=') == Some((*name, secret.phantom.as_str())) {
+                    let mut enc = format!("{name}=");
+                    for b in secret.value.bytes() {
+                        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                            enc.push(b as char);
+                        } else {
+                            enc.push_str(&format!("%{b:02X}"));
+                        }
+                    }
+                    enc
+                } else {
+                    pair.to_string()
+                }
+            })
+            .collect();
+        *wire = format!("{path}?{}", pairs.join("&"));
     }
-    Ok(body)
-}
-
-fn serialize_request(req: &HttpRequest, host: &str, canonical_target: &str) -> Vec<u8> {
-    let mut out = format!(
-        "{} {} HTTP/1.1\r\nHost: {host}\r\n",
-        req.method, canonical_target
-    )
-    .into_bytes();
+    let mut out = Zeroizing::new(Vec::with_capacity(req.body.len() + 4096));
+    out.extend_from_slice(
+        format!(
+            "{} {} HTTP/1.1\r\nHost: {}\r\n",
+            req.method,
+            wire.as_str(),
+            target.host
+        )
+        .as_bytes(),
+    );
     let mut saw_length = false;
-    for (name, value) in &req.headers {
-        if name.eq_ignore_ascii_case("host")
-            || name.eq_ignore_ascii_case("transfer-encoding")
-            || name.eq_ignore_ascii_case("proxy-connection")
-            || name.eq_ignore_ascii_case("connection")
-            || name.eq_ignore_ascii_case("range")
-            || name.eq_ignore_ascii_case("accept-encoding")
-        {
-            continue;
+    for (i, (name, value)) in req.headers.iter().enumerate() {
+        match name.to_ascii_lowercase().as_str() {
+            "host"
+            | "transfer-encoding"
+            | "proxy-connection"
+            | "proxy-authorization"
+            | "connection"
+            | "keep-alive"
+            | "upgrade"
+            | "te"
+            | "expect"
+            | "range"
+            | "if-range"
+            | "accept-encoding" => continue,
+            "content-length" => {
+                saw_length = true;
+                continue;
+            }
+            _ => {}
         }
-        if name.eq_ignore_ascii_case("content-length") {
-            saw_length = true;
-            out.extend_from_slice(format!("Content-Length: {}\r\n", req.body.len()).as_bytes());
-            continue;
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b": ");
+        match cred {
+            Some((secret, Placement::Header(slot))) if *slot == i => {
+                let real = Zeroizing::new(binding::real_header_value(
+                    value,
+                    &secret.phantom,
+                    secret.value.as_str(),
+                ));
+                out.extend_from_slice(real.as_bytes());
+            }
+            _ => out.extend_from_slice(value.as_bytes()),
         }
-        out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+        out.extend_from_slice(b"\r\n");
     }
-    if !saw_length && !req.body.is_empty() {
+    if saw_length || !req.body.is_empty() {
         out.extend_from_slice(format!("Content-Length: {}\r\n", req.body.len()).as_bytes());
     }
     out.extend_from_slice(b"Accept-Encoding: identity\r\nConnection: close\r\n\r\n");
     out.extend_from_slice(&req.body);
-    out
+    Ok(out)
 }
 
 async fn write_plain<S: AsyncWrite + Unpin>(stream: &mut S, code: u16, msg: &str) -> Result<()> {
@@ -1142,74 +1767,119 @@ async fn write_plain<S: AsyncWrite + Unpin>(stream: &mut S, code: u16, msg: &str
         400 => "Bad Request",
         403 => "Forbidden",
         405 => "Method Not Allowed",
+        413 => "Content Too Large",
         502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        508 => "Loop Detected",
         _ => "Error",
     };
     let resp = format!(
         "HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    stream.write_all(resp.as_bytes()).await?;
-    stream.flush().await?;
-    Ok(())
+    send(stream, resp.as_bytes()).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guard::Owner;
     use crate::profiles::Profile;
+
+    const REAL: &str = "ghp_realProxyTestToken000001";
+    const PHANTOM: &str = "ghp_BSVProxyTestToken0000001";
+
+    fn secret() -> UnlockedSecret {
+        UnlockedSecret {
+            name: "gh".into(),
+            kind: "github".into(),
+            phantom: PHANTOM.into(),
+            value: Zeroizing::new(REAL.into()),
+        }
+    }
 
     fn test_state(
         tmp: &tempfile::TempDir,
-        secret: &str,
-        phantom: &str,
         origins: OriginMap,
+        profile: Profile,
     ) -> Arc<ProxyState> {
-        let audit = Audit::open(&tmp.path().join("audit.sqlite")).expect("audit");
         Arc::new(ProxyState {
             ca: Arc::new(SessionCa::generate().expect("ca")),
-            policy: Policy::for_profile(Profile::Github, &[]),
-            tokens: Arc::new(tokio::sync::RwLock::new(TokenMap {
-                secrets: vec![UnlockedSecret {
-                    name: "gh".into(),
-                    kind: "github".into(),
-                    phantom: phantom.into(),
-                    value: Zeroizing::new(secret.into()),
-                }],
-            })),
+            policy: Policy::for_profile(profile, &[]),
+            tokens: Arc::new(tokio::sync::RwLock::new(TokenMap::new(vec![secret()]))),
             github_app_refresh: None,
             origins,
-            audit: Arc::new(Mutex::new(audit)),
+            audit: Arc::new(Mutex::new(
+                Audit::open(&tmp.path().join("audit.sqlite")).expect("audit"),
+            )),
             vault_id: "test-vault".into(),
-            tripwire: Arc::new(Notify::new()),
             tripwire_hit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            shutdown: Arc::new(Notify::new()),
+            guard: SessionGuard::new(Owner::current()),
             proxy_sock: tmp.path().join("proxy.sock"),
             binary: "test".into(),
             events: None,
-            owner_uid: 1000,
             org_policy: None,
         })
     }
 
+    type Seen = Arc<std::sync::Mutex<Vec<String>>>;
+
+    async fn origin(reply: fn(&str) -> Vec<u8>) -> (SocketAddr, Seen) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: Seen = Arc::default();
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                let log = Arc::clone(&log);
+                tokio::spawn(async move {
+                    let mut conn = Conn::new(s, Duration::from_secs(5));
+                    let Ok(Some(head)) = conn.head().await else {
+                        return;
+                    };
+                    let text = String::from_utf8_lossy(&head).into_owned();
+                    log.lock().unwrap().push(text.clone());
+                    let _ = conn.send(&reply(&text)).await;
+                });
+            }
+        });
+        (addr, seen)
+    }
+
+    async fn exchange(state: &Arc<ProxyState>, host: &'static str, req: &str) -> Vec<u8> {
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let st = Arc::clone(state);
+        let task = tokio::spawn(async move { serve_http_connection(server, &st, host).await });
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        let _ = client.read_to_end(&mut out).await;
+        let _ = task.await;
+        out
+    }
+
+    async fn get(state: &Arc<ProxyState>, host: &'static str, path: &str) -> String {
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        String::from_utf8_lossy(&exchange(state, host, &req).await).into_owned()
+    }
+
+    fn ok(body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    fn redirect(to: &str) -> Vec<u8> {
+        format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\n\r\n").into_bytes()
+    }
+
     #[test]
     fn audit_fields_redact_real_and_phantom_values() {
-        let tokens = TokenMap {
-            secrets: vec![UnlockedSecret {
-                name: "test".into(),
-                kind: "github".into(),
-                phantom: "phantom-canary".into(),
-                value: Zeroizing::new("real-canary".into()),
-            }],
-        };
-        let mut detail = serde_json::json!({
-            "path": "/real-canary/phantom-canary",
-            "nested": ["phantom-canary"]
-        });
-        scrub_secret_values(&mut detail, &tokens.secrets);
+        let mut detail = json!({ "path": format!("/{REAL}/{PHANTOM}"), "nested": [PHANTOM] });
+        scrub_secret_values(&mut detail, &[secret()]);
         let output = detail.to_string();
-        assert!(!output.contains("real-canary"));
-        assert!(!output.contains("phantom-canary"));
+        assert!(!output.contains(REAL) && !output.contains(PHANTOM));
         assert!(output.contains("[BSV-REDACTED]"));
     }
 
@@ -1241,206 +1911,149 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn smuggling_cl_and_te_rejected_and_reused_conn_checks_second_request() {
-        let tmp = tempfile::tempdir().expect("tmp");
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let seen_requests: Arc<std::sync::Mutex<Vec<String>>> =
-            Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen_bg = Arc::clone(&seen_requests);
-        let server = tokio::spawn(async move {
-            loop {
-                let Ok((mut s, _)) = listener.accept().await else {
-                    break;
-                };
-                let seen_conn = Arc::clone(&seen_bg);
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let n = s.read(&mut buf).await.unwrap_or(0);
-                    seen_conn
-                        .lock()
-                        .unwrap()
-                        .push(String::from_utf8_lossy(&buf[..n]).into_owned());
-                    let resp = concat!(
-                        "HTTP/1.1 200 OK\r\n",
-                        "X-Echo: ghp_realProxyTestToken000001\r\n",
-                        "Content-Length: 2\r\n",
-                        "Connection: close\r\n\r\nok"
-                    );
-                    let _ = s.write_all(resp.as_bytes()).await;
-                    let _ = s.flush().await;
-                });
-            }
-        });
-
+    async fn reused_connection_checks_each_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (addr, seen) = origin(|_| ok("ok")).await;
         let origins = OriginMap::new();
         origins.insert("api.github.com", addr).await;
-        let state = test_state(
-            &tmp,
-            "ghp_realProxyTestToken000001",
-            "ghp_BSVProxyTestToken0000001",
-            origins,
+        let state = test_state(&tmp, origins, Profile::Github);
+        let req = format!(
+            "GET /repos/a/b?raw=%2e%2e HTTP/1.1\r\nHost: api.github.com\r\nRange: bytes=0-5\r\nAccept-Encoding: gzip\r\nAuthorization: token {PHANTOM}\r\n\r\nGET /admin HTTP/1.1\r\nHost: api.github.com\r\n\r\n"
         );
+        let out = String::from_utf8(exchange(&state, "api.github.com", &req).await).unwrap();
+        assert!(
+            out.contains("200 OK") && out.contains("403 Forbidden"),
+            "{out}"
+        );
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].starts_with("GET /repos/a/b?raw=%2e%2e HTTP/1.1"));
+        assert!(seen[0].contains(REAL) && !seen[0].contains("Range"));
+        assert!(seen[0].contains("Accept-Encoding: identity"));
 
-        // 1. Reused keep-alive connection: req1 allowed (with Range stripped + header scrubbed),
-        //    req2 attempts /admin on same connection and must be rejected with 403.
-        let (mut client, mut proxy_side) = tokio::io::duplex(16 * 1024);
-        let st = Arc::clone(&state);
-        let task = tokio::spawn(async move {
-            serve_http_connection(&mut proxy_side, &st, "api.github.com").await
-        });
-        let req1 = concat!(
-            "GET /repos/a/b?raw=%2e%2e HTTP/1.1\r\n",
-            "Host: api.github.com\r\n",
-            "Range: bytes=0-5\r\n",
-            "Accept-Encoding: gzip, br\r\n",
-            "Authorization: token ghp_BSVProxyTestToken0000001\r\n",
-            "Connection: keep-alive\r\n\r\n"
-        );
-        let req2 = concat!(
-            "GET /admin HTTP/1.1\r\n",
-            "Host: api.github.com\r\n",
-            "Connection: close\r\n\r\n"
-        );
-        client.write_all(req1.as_bytes()).await.unwrap();
-        client.write_all(req2.as_bytes()).await.unwrap();
-        client.flush().await.unwrap();
-        let mut resp_all = Vec::new();
-        client.read_to_end(&mut resp_all).await.unwrap();
-        let _ = task.await;
-        let resp_text = String::from_utf8_lossy(&resp_all);
-        assert!(resp_text.contains("HTTP/1.1 200 OK"), "{resp_text}");
-        assert!(resp_text.contains("X-Echo: [BSV-REDACTED]"), "{resp_text}");
-        assert!(
-            !resp_text.contains("ghp_realProxyTestToken000001"),
-            "{resp_text}"
-        );
-        assert!(resp_text.contains("HTTP/1.1 403 Forbidden"), "{resp_text}");
-
-        let upstream = seen_requests.lock().unwrap().clone();
-        assert_eq!(upstream.len(), 1, "req2 /admin must never reach upstream");
-        assert!(
-            upstream[0].starts_with("GET /repos/a/b?raw=%2e%2e HTTP/1.1"),
-            "query string must stay untouched: {}",
-            upstream[0]
-        );
-        assert!(
-            !upstream[0].to_ascii_lowercase().contains("\r\nrange:"),
-            "outbound Range must be stripped: {}",
-            upstream[0]
-        );
-        assert!(
-            upstream[0].contains("Accept-Encoding: identity"),
-            "outbound Accept-Encoding must be identity: {}",
-            upstream[0]
-        );
-
-        // 2. Request with both Content-Length and Transfer-Encoding rejected with 400
-        let (mut client2, mut proxy_side2) = tokio::io::duplex(8 * 1024);
-        let st2 = Arc::clone(&state);
-        let task2 = tokio::spawn(async move {
-            serve_http_connection(&mut proxy_side2, &st2, "api.github.com").await
-        });
-        let smuggle = concat!(
-            "POST /repos/a/b HTTP/1.1\r\n",
-            "Host: api.github.com\r\n",
-            "Content-Length: 4\r\n",
-            "Transfer-Encoding: chunked\r\n\r\n",
-            "0\r\n\r\n"
-        );
-        client2.write_all(smuggle.as_bytes()).await.unwrap();
-        client2.flush().await.unwrap();
-        let mut resp2 = Vec::new();
-        client2.read_to_end(&mut resp2).await.unwrap();
-        let _ = task2.await;
-        let resp2_text = String::from_utf8_lossy(&resp2);
-        assert!(
-            resp2_text.contains("HTTP/1.1 400 Bad Request"),
-            "{resp2_text}"
-        );
-
-        server.abort();
+        let smuggle = "POST /repos/a/b HTTP/1.1\r\nHost: api.github.com\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        assert!(exchange(&state, "api.github.com", smuggle)
+            .await
+            .starts_with(b"HTTP/1.1 400"));
+        let huge = "POST /repos/a/b HTTP/1.1\r\nHost: api.github.com\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n";
+        assert!(exchange(&state, "api.github.com", huge)
+            .await
+            .starts_with(b"HTTP/1.1 413"));
     }
 
     #[tokio::test]
-    async fn compressed_upstream_response_fails_closed() {
-        let tmp = tempfile::tempdir().expect("tmp");
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let server = tokio::spawn(async move {
-            if let Ok((mut s, _)) = listener.accept().await {
-                let mut buf = [0u8; 4096];
-                let _ = s.read(&mut buf).await;
-                let resp = concat!(
-                    "HTTP/1.1 200 OK\r\n",
-                    "Content-Encoding: gzip\r\n",
-                    "Content-Length: 10\r\n",
-                    "Connection: close\r\n\r\n",
-                    "0123456789"
-                );
-                let _ = s.write_all(resp.as_bytes()).await;
-                let _ = s.flush().await;
+    async fn reflections_and_compression_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (addr, _) = origin(|req| {
+            if req.contains("/repos/gz") {
+                b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\n\r\nzz".to_vec()
+            } else if req.contains("/repos/hdr") {
+                format!("HTTP/1.1 200 OK\r\nX-Echo: {REAL}\r\nContent-Length: 0\r\n\r\n").into_bytes()
+            } else if req.contains("/repos/late") {
+                ok(&format!("{}{REAL}", "x".repeat(PRESCAN * 2)))
+            } else if req.contains("/repos/sse") {
+                format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{REAL}\r\n0\r\n\r\n", REAL.len()).into_bytes()
+            } else if req.contains("/repos/short") {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc".to_vec()
+            } else {
+                ok(REAL)
             }
-        });
+        })
+        .await;
         let origins = OriginMap::new();
         origins.insert("api.github.com", addr).await;
-        let state = test_state(
-            &tmp,
-            "ghp_realGzipCanaryToken00001",
-            "ghp_BSVGzipCanaryToken000001",
-            origins,
+        let state = test_state(&tmp, origins, Profile::Github);
+        for path in ["/repos/gz", "/repos/hdr", "/repos/body", "/repos/short"] {
+            let out = get(&state, "api.github.com", path).await;
+            assert!(
+                out.starts_with("HTTP/1.1 502") && !out.contains(REAL),
+                "{path}: {out}"
+            );
+        }
+        for path in ["/repos/late", "/repos/sse"] {
+            let out = get(&state, "api.github.com", path).await;
+            assert!(
+                !out.contains(&REAL[..12]) && !out.ends_with("0\r\n\r\n"),
+                "{path}"
+            );
+        }
+        let rows = state.audit.lock().await.rows().unwrap();
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.detail_json.contains("reflected-secret"))
+                .count(),
+            4
         );
-        let (mut client, mut proxy_side) = tokio::io::duplex(8 * 1024);
-        let st = Arc::clone(&state);
-        let task = tokio::spawn(async move {
-            serve_http_connection(&mut proxy_side, &st, "api.github.com").await
-        });
-        let req = "GET /repos/a/b HTTP/1.1\r\nHost: api.github.com\r\nConnection: close\r\n\r\n";
-        client.write_all(req.as_bytes()).await.unwrap();
-        client.flush().await.unwrap();
-        let mut resp = Vec::new();
-        client.read_to_end(&mut resp).await.unwrap();
-        let _ = task.await;
-        let text = String::from_utf8_lossy(&resp);
-        assert!(text.contains("HTTP/1.1 502 Bad Gateway"), "{text}");
-        assert!(!text.contains("0123456789"), "{text}");
-        server.abort();
     }
 
-    #[test]
-    fn basic_auth_phantom_is_detected_and_swapped_preserving_username() {
-        let phantom = "ghs_BSV0123456789abcdef0123456789abcdef";
-        let real = "ghs_REAL_LIVE_GITHUB_APP_TOKEN_9876543210abcdef_LONGER";
-        let map = TokenMap {
-            secrets: vec![UnlockedSecret {
-                name: "gh".into(),
-                kind: "github".into(),
-                phantom: phantom.into(),
-                value: Zeroizing::new(real.into()),
-            }],
-        };
-        let b64_phantom = encode_base64_std(format!("x-access-token:{phantom}").as_bytes());
-        let b64_real = encode_base64_std(format!("x-access-token:{real}").as_bytes());
-        let req = format!(
-            "GET /delusion-labs/bsv-proof-a.git/info/refs?service=git-upload-pack HTTP/1.1\r\n\
-             Host: github.com\r\n\
-             Authorization: Basic {b64_phantom}\r\n\
-             Connection: close\r\n\r\n"
+    #[tokio::test]
+    async fn redirects_are_followed_safely() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (addr, seen) = origin(|req| {
+            let path = req.split(' ').nth(1).unwrap();
+            match path {
+                "/simple/x" => redirect("/simple/x/"),
+                "/simple/x/" => redirect("https://files.pythonhosted.org/f/x.whl"),
+                "/loop" => redirect("https://pypi.org/loop"),
+                "/evil" => redirect("https://evil.test/"),
+                "/plain" => redirect("http://pypi.org/"),
+                p if p.starts_with("/n/") => {
+                    redirect(&format!("{}", p[3..].parse::<u32>().unwrap() + 1))
+                }
+                _ => ok("done"),
+            }
+        })
+        .await;
+        let origins = OriginMap::new();
+        origins.insert("pypi.org", addr).await;
+        origins.insert("files.pythonhosted.org", addr).await;
+        let state = test_state(&tmp, origins, Profile::Pkg);
+        assert!(get(&state, "pypi.org", "/simple/x").await.ends_with("done"));
+        assert!(seen.lock().unwrap()[2].contains("Host: files.pythonhosted.org"));
+        assert!(get(&state, "pypi.org", "/loop")
+            .await
+            .contains("REDIRECT_LOOP"));
+        assert!(get(&state, "pypi.org", "/n/0")
+            .await
+            .contains("REDIRECT_LIMIT"));
+        assert!(get(&state, "pypi.org", "/evil")
+            .await
+            .contains("REDIRECT_DENIED"));
+        assert!(get(&state, "pypi.org", "/plain")
+            .await
+            .contains("REDIRECT_DENIED"));
+    }
+
+    #[tokio::test]
+    async fn head_interim_and_large_bodies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (addr, _) = origin(|req| {
+            if req.starts_with("HEAD") {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 1234\r\n\r\n".to_vec()
+            } else if req.contains("/repos/big") {
+                ok(&"y".repeat(10 * 1024 * 1024))
+            } else {
+                [b"HTTP/1.1 100 Continue\r\n\r\n".to_vec(), ok("fine")].concat()
+            }
+        })
+        .await;
+        let origins = OriginMap::new();
+        origins.insert("api.github.com", addr).await;
+        let state = test_state(&tmp, origins, Profile::Github);
+        let out = exchange(
+            &state,
+            "api.github.com",
+            "HEAD /repos/a HTTP/1.1\r\nHost: api.github.com\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(String::from_utf8_lossy(&out).contains("Content-Length: 1234"));
+        assert!(get(&state, "api.github.com", "/repos/a")
+            .await
+            .ends_with("fine"));
+        let big = get(&state, "api.github.com", "/repos/big").await;
+        assert_eq!(
+            big.split_once("\r\n\r\n").unwrap().1.len(),
+            10 * 1024 * 1024
         );
-        assert!(
-            map.phantom_present(req.as_bytes()),
-            "Basic-auth encoded phantom must trigger phantom_present for tripwire"
-        );
-        let swapped = String::from_utf8(map.swap_to_real(req.as_bytes())).expect("utf8");
-        assert!(
-            swapped.contains(&format!("Authorization: Basic {b64_real}\r\n")),
-            "expected swapped Basic auth header, got: {swapped}"
-        );
-        assert!(!swapped.contains(&b64_phantom));
-        assert!(!swapped.contains(phantom));
     }
 }

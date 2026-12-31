@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 use tokio::net::UnixStream;
@@ -12,11 +14,33 @@ use crate::proto::{Request, Response, SessionEvent, PROTOCOL_VERSION};
 #[derive(Clone)]
 pub struct Client {
     sock: PathBuf,
+    /// Capability tokens for sessions this client opened.
+    tokens: Arc<Mutex<HashMap<String, String>>>,
+}
+
+fn response_error(resp: Response) -> BsvError {
+    let err = resp.error.unwrap_or(crate::proto::ProtoError {
+        code: "INTERNAL".into(),
+        message: "daemon error".into(),
+    });
+    if err.code == "APPROVAL_REQUIRED" {
+        if let Some(body) = resp.body {
+            return BsvError::ApprovalRequired(Box::new(body));
+        }
+    }
+    let message = err
+        .message
+        .strip_prefix(&format!("{}: ", err.code))
+        .unwrap_or(&err.message);
+    BsvError::msg(format!("{}: {message}", err.code))
 }
 
 impl Client {
     pub fn new(sock: PathBuf) -> Self {
-        Self { sock }
+        Self {
+            sock,
+            tokens: Arc::default(),
+        }
     }
 
     pub fn from_env() -> Result<Self> {
@@ -27,7 +51,20 @@ impl Client {
         &self.sock
     }
 
-    pub async fn call(&self, op: &str, body: Value) -> Result<Value> {
+    fn token(&self, id: &str) -> Option<String> {
+        self.tokens.lock().ok()?.get(id).cloned()
+    }
+
+    pub async fn call(&self, op: &str, mut body: Value) -> Result<Value> {
+        if matches!(op, "RunEnd" | "RunKill") && body.get("session_token").is_none() {
+            if let Some(token) = body
+                .get("session_id")
+                .and_then(Value::as_str)
+                .and_then(|id| self.token(id))
+            {
+                body["session_token"] = json!(token);
+            }
+        }
         let mut stream = UnixStream::connect(&self.sock).await.map_err(|error| {
             if error.kind() == std::io::ErrorKind::PermissionDenied {
                 BsvError::msg(format!(
@@ -54,13 +91,19 @@ impl Client {
             return Err(BsvError::msg("IPC response id mismatch"));
         }
         if !resp.ok {
-            let err = resp.error.unwrap_or(crate::proto::ProtoError {
-                code: "INTERNAL".into(),
-                message: "daemon error".into(),
-            });
-            return Err(BsvError::msg(format!("{}: {}", err.code, err.message)));
+            return Err(response_error(resp));
         }
-        Ok(resp.body.unwrap_or(json!({})))
+        let out = resp.body.unwrap_or(json!({}));
+        if op == "RunStart" {
+            if let (Some(id), Some(token), Ok(mut tokens)) = (
+                out.get("session_id").and_then(Value::as_str),
+                out.get("session_token").and_then(Value::as_str),
+                self.tokens.lock(),
+            ) {
+                tokens.insert(id.to_string(), token.to_string());
+            }
+        }
+        Ok(out)
     }
 
     pub async fn subscribe(&self, session_id: &str) -> Result<UnixStream> {
@@ -70,16 +113,12 @@ impl Client {
             v: PROTOCOL_VERSION,
             id: id.clone(),
             op: "RunSubscribe".into(),
-            body: json!({ "session_id": session_id }),
+            body: json!({ "session_id": session_id, "session_token": self.token(session_id) }),
         };
         write_frame(&mut stream, &req).await?;
         let resp: Response = read_frame(&mut stream).await?;
         if !resp.ok {
-            let err = resp.error.unwrap_or(crate::proto::ProtoError {
-                code: "INTERNAL".into(),
-                message: "subscribe failed".into(),
-            });
-            return Err(BsvError::msg(format!("{}: {}", err.code, err.message)));
+            return Err(response_error(resp));
         }
         Ok(stream)
     }

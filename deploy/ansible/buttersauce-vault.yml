@@ -4,12 +4,32 @@
   hosts: "{{ bsv_hosts | default('buttersauce_vault') }}"
   become: true
   vars:
-    bsv_deb_src: "{{ playbook_dir }}/../../dist/buttersauce-vault_1.0.0_amd64.deb"
+    bsv_deb_src: "{{ playbook_dir }}/../../dist/buttersauce-vault_1.0.1_amd64.deb"
+    bsv_deb_sha256: ""
     bsv_org_pubkey_src: ""
     bsv_policy_src: ""
     bsv_license_src: ""
     bsv_siem_config_src: ""
+    bsv_users: []
   tasks:
+    - name: Verify the .deb SHA-256 when a checksum is provided
+      ansible.builtin.stat:
+        path: "{{ bsv_deb_src }}"
+        checksum_algorithm: sha256
+      register: bsv_deb_stat
+      delegate_to: localhost
+      become: false
+      run_once: true
+      when: bsv_deb_sha256 | length > 0
+
+    - name: Require the provided .deb checksum to match
+      ansible.builtin.assert:
+        that:
+          - bsv_deb_stat.stat.exists
+          - bsv_deb_stat.stat.checksum == bsv_deb_sha256
+        fail_msg: "SHA-256 mismatch for {{ bsv_deb_src }}"
+      when: bsv_deb_sha256 | length > 0
+
     - name: Install the signed .deb
       ansible.builtin.apt:
         deb: "{{ bsv_deb_src }}"
@@ -21,6 +41,14 @@
         state: started
         enabled: true
 
+    - name: Add listed users to bsv-users
+      ansible.builtin.user:
+        name: "{{ item }}"
+        groups: bsv-users
+        append: true
+      loop: "{{ bsv_users }}"
+      when: bsv_users | length > 0
+
     - name: Stage enrollment artifacts
       ansible.builtin.file:
         path: /etc/buttersauce-vault
@@ -29,53 +57,96 @@
         group: root
         mode: "0755"
 
-    - name: Copy org public key
-      ansible.builtin.copy:
-        src: "{{ bsv_org_pubkey_src }}"
-        dest: /root/bsv-org-pubkey
-        mode: "0644"
-      when: bsv_org_pubkey_src | length > 0
-
-    - name: Copy signed org policy
-      ansible.builtin.copy:
-        src: "{{ bsv_policy_src }}"
-        dest: /root/bsv-org-policy.bsvpolicy
-        mode: "0644"
-      when: bsv_policy_src | length > 0
-
-    - name: Copy offline license
-      ansible.builtin.copy:
-        src: "{{ bsv_license_src }}"
-        dest: /root/bsv-license.json
-        mode: "0600"
-      when: bsv_license_src | length > 0
-
-    - name: Copy SIEM sink config
-      ansible.builtin.copy:
-        src: "{{ bsv_siem_config_src }}"
-        dest: /root/bsv-siem.toml
-        mode: "0600"
-      when: bsv_siem_config_src | length > 0
-
-    - name: Enroll org policy, license, and SIEM sinks
-      ansible.builtin.command:
-        argv:
-          - bsv
-          - enroll
-          - --non-interactive
-          - --org-pubkey
-          - /root/bsv-org-pubkey
-          - --policy
-          - /root/bsv-org-policy.bsvpolicy
-          - --license
-          - /root/bsv-license.json
-          - --siem-config
-          - /root/bsv-siem.toml
+    - name: Copy and enroll organization policy
       when:
         - bsv_org_pubkey_src | length > 0
         - bsv_policy_src | length > 0
-      register: bsv_enroll
-      changed_when: bsv_enroll.rc == 0
+      block:
+        - name: Read current daemon status
+          ansible.builtin.command: bsv status --json
+          register: bsv_before
+          changed_when: false
+
+        - name: Record checksums of the enrollment inputs
+          ansible.builtin.stat:
+            path: "{{ item }}"
+            checksum_algorithm: sha256
+          loop: "{{ [bsv_org_pubkey_src, bsv_policy_src, bsv_license_src, bsv_siem_config_src] | select | list }}"
+          register: bsv_inputs
+          delegate_to: localhost
+          become: false
+
+        - name: Read the record of the last enrollment
+          ansible.builtin.slurp:
+            src: /etc/buttersauce-vault/.enrolled
+          register: bsv_enrolled
+          failed_when: false
+
+        - name: Decide whether enrollment is needed
+          ansible.builtin.set_fact:
+            bsv_fingerprint: "{{ bsv_inputs.results | map(attribute='stat.checksum') | join(':') }}"
+            bsv_needs_enroll: >-
+              {{ (bsv_enrolled.content | default('') | b64decode | trim)
+                 != (bsv_inputs.results | map(attribute='stat.checksum') | join(':'))
+                 or not (bsv_before.stdout | from_json).org_policy }}
+
+        - name: Enroll
+          when: bsv_needs_enroll | bool
+          block:
+            - name: Copy org public key
+              ansible.builtin.copy:
+                src: "{{ bsv_org_pubkey_src }}"
+                dest: /root/bsv-org-pubkey
+                mode: "0644"
+
+            - name: Copy signed org policy
+              ansible.builtin.copy:
+                src: "{{ bsv_policy_src }}"
+                dest: /root/bsv-org-policy.bsvpolicy
+                mode: "0644"
+
+            - name: Copy offline license
+              ansible.builtin.copy:
+                src: "{{ bsv_license_src }}"
+                dest: /root/bsv-license.json
+                mode: "0600"
+              when: bsv_license_src | length > 0
+
+            - name: Copy SIEM sink config
+              ansible.builtin.copy:
+                src: "{{ bsv_siem_config_src }}"
+                dest: /root/bsv-siem.toml
+                mode: "0600"
+              when: bsv_siem_config_src | length > 0
+
+            - name: Build the enroll argument list
+              ansible.builtin.set_fact:
+                bsv_enroll_argv: "{{ ['bsv', 'enroll', '--non-interactive', '--org-pubkey', '/root/bsv-org-pubkey', '--policy', '/root/bsv-org-policy.bsvpolicy'] + (['--license', '/root/bsv-license.json'] if (bsv_license_src | length > 0) else []) + (['--siem-config', '/root/bsv-siem.toml'] if (bsv_siem_config_src | length > 0) else []) }}"
+
+            - name: Enroll org policy and optional license or SIEM sinks
+              ansible.builtin.command:
+                argv: "{{ bsv_enroll_argv }}"
+              register: bsv_enroll
+              changed_when: bsv_enroll.rc == 0
+
+            - name: Record the enrolled inputs
+              ansible.builtin.copy:
+                content: "{{ bsv_fingerprint }}\n"
+                dest: /etc/buttersauce-vault/.enrolled
+                owner: root
+                group: root
+                mode: "0600"
+
+      always:
+        - name: Remove staged enrollment copies
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - /root/bsv-org-pubkey
+            - /root/bsv-org-policy.bsvpolicy
+            - /root/bsv-license.json
+            - /root/bsv-siem.toml
 
     - name: Check machine-readable status
       ansible.builtin.command: bsv status --json
@@ -85,6 +156,6 @@
     - name: Require a parseable status document
       ansible.builtin.assert:
         that:
-          - bsv_status.stdout | from_json
+          - (bsv_status.stdout | from_json) is mapping
           - (bsv_status.stdout | from_json).daemon == 'buttersauce-vaultd'
           - (bsv_status.stdout | from_json).bubblewrap.meets_floor | bool

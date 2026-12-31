@@ -350,7 +350,7 @@ async fn post_webhook(url: &str, event: &Value, secret: Option<&str>) -> Result<
     let parsed = parse_http_url(url)?;
     if parsed.scheme == "http" && !allow_http_webhook(&parsed.host) {
         return Err(BsvError::msg(
-            "http webhook is allowed only for loopback tests or BSV_ALLOW_TEST_WEBHOOK=1",
+            "plain http webhooks are allowed only on loopback; use https",
         ));
     }
     let body = serde_json::to_vec(event)?;
@@ -523,7 +523,8 @@ fn parse_http_url(url: &str) -> Result<HttpUrl> {
 }
 
 fn allow_http_webhook(host: &str) -> bool {
-    matches!(std::env::var("BSV_ALLOW_TEST_WEBHOOK").as_deref(), Ok("1"))
+    (cfg!(any(test, feature = "test-hooks"))
+        && matches!(std::env::var("BSV_ALLOW_TEST_WEBHOOK").as_deref(), Ok("1")))
         || host == "127.0.0.1"
         || host == "localhost"
         || host == "::1"

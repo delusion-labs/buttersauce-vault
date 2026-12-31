@@ -5,6 +5,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME: usize = 1024 * 1024;
 pub const MAX_SECRET: usize = 16 * 1024;
 pub const DEFAULT_TTL_S: u64 = 900;
+pub const MAX_SESSION_TTL_S: u64 = 14400;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {

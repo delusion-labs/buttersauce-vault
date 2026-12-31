@@ -2,13 +2,16 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use bsv::run::{ensure_daemon, ensure_unlocked, DaemonGuard};
-use bsv_core::approver::{self, ApprovalPayload};
+use bsv_core::approver::{self, PendingChallenge};
 use bsv_core::client::Client;
 use bsv_core::paths::{daemon_sock_path, ensure_home, ensure_runtime};
+use bsv_core::BsvError;
 use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
 
 static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+const EXPORT_PASS: &str = "export-pass";
 
 struct Fixture {
     _tmp: tempfile::TempDir,
@@ -31,7 +34,7 @@ fn set_env(home: &Path, runtime: &Path, etc: &Path) {
     std::env::set_var("BSV_ALLOW_TEST_ORIGINS", "1");
     std::env::set_var("BSV_ALLOW_TEST_SSH", "1");
     std::env::set_var("BSV_PASSPHRASE", "test-pass");
-    std::env::set_var("BSV_EXPORT_PASSPHRASE", "export-pass");
+    std::env::set_var("BSV_EXPORT_PASSPHRASE", EXPORT_PASS);
     std::env::remove_var("BSV_PEER_DENY_SELF");
     std::env::remove_var("BSV_SOCKET");
     std::env::remove_var("BSV_APPROVERS_CONFIG");
@@ -86,31 +89,57 @@ fn gen_key(seed_byte: u8) -> ([u8; 32], String, String) {
     )
 }
 
+fn approval_required(err: BsvError) -> Value {
+    match err {
+        BsvError::ApprovalRequired(body) => {
+            assert!(
+                body["encoded"]
+                    .as_str()
+                    .is_some_and(|encoded| encoded.starts_with("bsvc1.")),
+                "daemon challenge must include encoded: {body}"
+            );
+            assert!(
+                body["challenge_id"].as_str().is_some(),
+                "daemon challenge must include challenge_id: {body}"
+            );
+            *body
+        }
+        other => panic!("expected APPROVAL_REQUIRED, got {other}"),
+    }
+}
+
+async fn require_approval(client: &Client, op: &str, body: Value) -> Value {
+    let err = client
+        .call(op, body)
+        .await
+        .expect_err("paired approver must require a signature");
+    approval_required(err)
+}
+
 fn sign_challenge(resp: &Value, key_id: &str, seed: &[u8; 32]) -> Value {
-    let scope = &resp["scope"];
-    let payload = ApprovalPayload {
-        action: scope["action"].as_str().unwrap_or("").to_string(),
-        branch: scope["branch"].as_str().unwrap_or("").to_string(),
-        challenge_nonce: resp["challenge_nonce"].as_str().expect("nonce").to_string(),
-        expires_at: resp["expires_at"].as_i64().expect("expires_at"),
-        host: scope["host"].as_str().unwrap_or("").to_string(),
-        issued_at: resp["issued_at"].as_i64().expect("issued_at"),
-        key_id: key_id.to_string(),
-        method: scope["method"].as_str().unwrap_or("").to_string(),
-        path_or_ref: scope["path_or_ref"].as_str().unwrap_or("").to_string(),
-        payload_sha256: scope["payload_sha256"].as_str().unwrap_or("").to_string(),
-        repo: scope["repo"].as_str().unwrap_or("").to_string(),
-        requester_uid: resp["requester_uid"].as_u64().expect("uid") as u32,
-        session_id: scope["session_id"].as_str().map(str::to_string),
-        vault_id: resp["vault_id"].as_str().expect("vault_id").to_string(),
-        version: 1,
-    };
-    let sig = approver::sign_approval(&payload, seed).expect("sign");
+    let challenge: PendingChallenge =
+        serde_json::from_value(resp.clone()).expect("daemon-issued PendingChallenge");
+    let sig = approver::sign_approval(&challenge.payload_for_key(key_id), seed).expect("sign");
     json!({
-        "challenge_id": resp["challenge_id"].as_str().expect("id"),
+        "challenge_id": challenge.challenge_nonce,
         "key_id": key_id,
         "signature": sig
     })
+}
+
+async fn call_signed(
+    client: &Client,
+    op: &str,
+    mut body: Value,
+    key_id: &str,
+    seed: &[u8; 32],
+) -> Value {
+    let challenge = require_approval(client, op, body.clone()).await;
+    body["approval"] = sign_challenge(&challenge, key_id, seed);
+    client
+        .call(op, body)
+        .await
+        .unwrap_or_else(|err| panic!("{op} with signed approval failed: {err}"))
 }
 
 fn generate_ssh_key(dir: &Path) -> String {
@@ -174,35 +203,24 @@ async fn enrollment_bootstrap_second_device_removal_and_readonly_config() {
     assert_eq!(paired1["key_id"], key_id1);
 
     // 3. Second device fails with only vault_passphrase (requires existing approver signature)
-    assert!(fx
-        .client
-        .call(
-            "ApproverPair",
-            json!({
-                "label": "phone2",
-                "pubkey": pub2,
-                "vault_passphrase": "test-pass"
-            }),
-        )
-        .await
-        .is_err());
+    let pair2_required = require_approval(
+        &fx.client,
+        "ApproverPair",
+        json!({
+            "label": "phone2",
+            "pubkey": pub2,
+            "vault_passphrase": "test-pass"
+        }),
+    )
+    .await;
+    assert_eq!(pair2_required["scope"]["action"], "approver_pair");
+    assert_eq!(
+        pair2_required["scope"]["payload_sha256"],
+        approver::sha256_hex(pub2.as_bytes())
+    );
 
-    // 4. Second device succeeds with valid challenge signed by phone1
-    let ch_pair2 = fx
-        .client
-        .call(
-            "ApprovalChallenge",
-            json!({
-                "action": "approver_pair",
-                "payload_sha256": approver::sha256_hex(pub2.as_bytes()),
-                "key_id": key_id1
-            }),
-        )
-        .await
-        .expect("challenge pair2");
-    assert!(ch_pair2["canonical_json"].as_str().is_some());
-    assert!(ch_pair2["signing_hash_sha256"].as_str().is_some());
-    let approval2 = sign_challenge(&ch_pair2, &key_id1, &seed1);
+    // 4. Second device succeeds with the daemon-issued challenge signed by phone1
+    let approval2 = sign_challenge(&pair2_required, &key_id1, &seed1);
     let paired2 = fx
         .client
         .call(
@@ -218,24 +236,17 @@ async fn enrollment_bootstrap_second_device_removal_and_readonly_config() {
     assert_eq!(paired2["key_id"], key_id2);
 
     // 5. Removal fails without signature, succeeds with signature
-    assert!(fx
-        .client
-        .call("ApproverRemove", json!({ "key_id": key_id2 }))
-        .await
-        .is_err());
-    let ch_rm = fx
-        .client
-        .call(
-            "ApprovalChallenge",
-            json!({ "action": "approver_remove", "path_or_ref": key_id2 }),
-        )
-        .await
-        .expect("challenge rm");
-    let approval_rm = sign_challenge(&ch_rm, &key_id1, &seed1);
+    let rm_required =
+        require_approval(&fx.client, "ApproverRemove", json!({ "key_id": key_id2 })).await;
+    assert_eq!(rm_required["scope"]["action"], "approver_remove");
+    assert_eq!(rm_required["scope"]["path_or_ref"], key_id2);
     fx.client
         .call(
             "ApproverRemove",
-            json!({ "key_id": key_id2, "approval": approval_rm }),
+            json!({
+                "key_id": key_id2,
+                "approval": sign_challenge(&rm_required, &key_id1, &seed1)
+            }),
         )
         .await
         .expect("remove second");
@@ -256,20 +267,16 @@ async fn enrollment_bootstrap_second_device_removal_and_readonly_config() {
     assert!(arr
         .iter()
         .any(|a| a["key_id"] == key_id_ro && a["readonly"] == true));
-    let ch_rm_ro = fx
-        .client
-        .call(
-            "ApprovalChallenge",
-            json!({ "action": "approver_remove", "path_or_ref": key_id_ro }),
-        )
-        .await
-        .expect("challenge rm ro");
-    let approval_rm_ro = sign_challenge(&ch_rm_ro, &key_id1, &seed1);
+    let rm_ro =
+        require_approval(&fx.client, "ApproverRemove", json!({ "key_id": key_id_ro })).await;
     assert!(fx
         .client
         .call(
             "ApproverRemove",
-            json!({ "key_id": key_id_ro, "approval": approval_rm_ro }),
+            json!({
+                "key_id": key_id_ro,
+                "approval": sign_challenge(&rm_ro, &key_id1, &seed1)
+            }),
         )
         .await
         .is_err());
@@ -298,37 +305,90 @@ async fn paired_device_gates_vault_export_restore_import_rm_and_ssh_session() {
         .expect("pair");
 
     // Without paired approval, all high-impact ops must fail closed
-    assert!(fx
-        .client
+    let export_denied = require_approval(
+        &fx.client,
+        "VaultExport",
+        json!({ "vault_passphrase": "test-pass", "export_passphrase": EXPORT_PASS }),
+    )
+    .await;
+    assert_eq!(export_denied["scope"]["action"], "vault_export");
+    let import_denied = require_approval(
+        &fx.client,
+        "Import",
+        json!({ "items": [{ "name": "openai", "kind": "openai", "value": "sk-test1234567890" }] }),
+    )
+    .await;
+    assert_eq!(import_denied["scope"]["action"], "import");
+    let rm_denied = require_approval(
+        &fx.client,
+        "Rm",
+        json!({ "name": "gh", "vault_passphrase": "test-pass" }),
+    )
+    .await;
+    assert_eq!(rm_denied["scope"]["action"], "rm");
+
+    // Once an approver is paired, ordinary GitHub sessions also need approval.
+    let github_run = json!({
+        "profile": "github",
+        "cwd": fx.cwd,
+        "argv0": "true",
+        "argv": ["true"],
+        "timeout_s": 10
+    });
+    let github_denied = require_approval(&fx.client, "RunStart", github_run.clone()).await;
+    assert_eq!(github_denied["scope"]["action"], "run_session");
+    let github_started = {
+        let mut body = github_run;
+        body["approval"] = sign_challenge(&github_denied, &key_id, &seed);
+        fx.client
+            .call("RunStart", body)
+            .await
+            .expect("github run with approval")
+    };
+    fx.client
         .call(
-            "VaultExport",
-            json!({ "vault_passphrase": "test-pass", "export_passphrase": "exp" }),
+            "RunEnd",
+            json!({ "session_id": github_started["session_id"] }),
         )
         .await
-        .is_err());
-    assert!(fx
+        .expect("end github");
+
+    // Drill stays exempt because it holds only a decoy.
+    fx.client
+        .call("DrillStart", json!({}))
+        .await
+        .expect("drill start");
+    let drill_started = fx
         .client
         .call(
-            "Import",
-            json!({ "items": [{ "name": "openai", "kind": "openai", "value": "sk-test1234567890" }] }),
+            "RunStart",
+            json!({
+                "profile": "drill",
+                "cwd": fx.cwd,
+                "argv0": "true",
+                "timeout_s": 10
+            }),
         )
         .await
-        .is_err());
-    assert!(fx
-        .client
+        .expect("drill run needs no approval");
+    fx.client
         .call(
-            "Rm",
-            json!({ "name": "gh", "vault_passphrase": "test-pass" }),
+            "RunEnd",
+            json!({ "session_id": drill_started["session_id"] }),
         )
         .await
-        .is_err());
+        .expect("end drill");
 
     // 1. VaultExport succeeds with current vault_passphrase + signed approval (via ApprovalSubmit grant!)
-    let ch_exp = fx
-        .client
-        .call("ApprovalChallenge", json!({ "action": "vault_export" }))
-        .await
-        .expect("ch exp");
+    let ch_exp = require_approval(
+        &fx.client,
+        "VaultExport",
+        json!({
+            "vault_passphrase": "test-pass",
+            "export_passphrase": EXPORT_PASS
+        }),
+    )
+    .await;
     let sub_exp = sign_challenge(&ch_exp, &key_id, &seed);
     let submitted = fx
         .client
@@ -342,7 +402,7 @@ async fn paired_device_gates_vault_export_restore_import_rm_and_ssh_session() {
             "VaultExport",
             json!({
                 "vault_passphrase": "test-pass",
-                "export_passphrase": "exp",
+                "export_passphrase": EXPORT_PASS,
                 "approval_grant": grant_id
             }),
         )
@@ -350,129 +410,64 @@ async fn paired_device_gates_vault_export_restore_import_rm_and_ssh_session() {
         .expect("vault export");
 
     // 2. VaultRestore fails without approval, succeeds with signed approval
-    assert!(fx
-        .client
-        .call(
-            "VaultRestore",
-            json!({
-                "vault_passphrase": "test-pass",
-                "export_passphrase": "exp",
-                "overwrite": true,
-                "backup": backup.clone()
-            }),
-        )
-        .await
-        .is_err());
-    let ch_res = fx
-        .client
-        .call("ApprovalChallenge", json!({ "action": "vault_restore" }))
-        .await
-        .expect("ch res");
+    let restore_body = json!({
+        "vault_passphrase": "test-pass",
+        "export_passphrase": EXPORT_PASS,
+        "overwrite": true,
+        "backup": backup.clone()
+    });
+    let ch_res = require_approval(&fx.client, "VaultRestore", restore_body.clone()).await;
+    assert_eq!(ch_res["scope"]["action"], "vault_restore");
+    let mut restore_ok = restore_body;
+    restore_ok["approval"] = sign_challenge(&ch_res, &key_id, &seed);
     fx.client
-        .call(
-            "VaultRestore",
-            json!({
-                "vault_passphrase": "test-pass",
-                "export_passphrase": "exp",
-                "overwrite": true,
-                "backup": backup,
-                "approval": sign_challenge(&ch_res, &key_id, &seed)
-            }),
-        )
+        .call("VaultRestore", restore_ok)
         .await
         .expect("vault restore");
 
     // 3. Import succeeds with signed approval
-    let ch_imp = fx
-        .client
-        .call(
-            "ApprovalChallenge",
-            json!({ "action": "import", "path_or_ref": "openai" }),
-        )
-        .await
-        .expect("ch imp");
-    fx.client
-        .call(
-            "Import",
-            json!({
-                "items": [{ "name": "openai", "kind": "openai", "value": "sk-test1234567890" }],
-                "approval": sign_challenge(&ch_imp, &key_id, &seed)
-            }),
-        )
-        .await
-        .expect("import");
+    call_signed(
+        &fx.client,
+        "Import",
+        json!({
+            "items": [{ "name": "openai", "kind": "openai", "value": "sk-test1234567890" }]
+        }),
+        &key_id,
+        &seed,
+    )
+    .await;
 
-    // 4. ImportSsh with allowed_hosts + RunStart ssh_session require paired approval
-    let ch_ssh_imp = fx
-        .client
-        .call(
-            "ApprovalChallenge",
-            json!({
-                "action": "import_ssh",
-                "host": "github.com:22",
-                "path_or_ref": "laptop"
-            }),
-        )
-        .await
-        .expect("ch ssh imp");
-    fx.client
-        .call(
-            "ImportSsh",
-            json!({
-                "name": "laptop",
-                "key": ssh_key_text,
-                "allowed_hosts": ["github.com:22"],
-                "vault_passphrase": "test-pass",
-                "approval": sign_challenge(&ch_ssh_imp, &key_id, &seed)
-            }),
-        )
-        .await
-        .expect("import ssh");
+    // 4. ImportSsh with allowed_hosts + RunStart ssh session require paired approval
+    call_signed(
+        &fx.client,
+        "ImportSsh",
+        json!({
+            "name": "laptop",
+            "key": ssh_key_text,
+            "allowed_hosts": ["github.com:22"],
+            "vault_passphrase": "test-pass"
+        }),
+        &key_id,
+        &seed,
+    )
+    .await;
 
-    // ssh_session fails without approval
-    assert!(fx
-        .client
-        .call(
-            "RunStart",
-            json!({
-                "profile": "ssh",
-                "allow_ssh_host": ["github.com:22"],
-                "ssh_key": "laptop",
-                "cwd": fx.cwd,
-                "argv0": "true",
-                "timeout_s": 10
-            }),
-        )
-        .await
-        .is_err());
-
-    // ssh_session succeeds with approval for github.com:22
-    let ch_ssh_run = fx
-        .client
-        .call(
-            "ApprovalChallenge",
-            json!({
-                "action": "ssh_session",
-                "host": "github.com:22",
-                "path_or_ref": "laptop"
-            }),
-        )
-        .await
-        .expect("ch ssh run");
+    let ssh_run = json!({
+        "profile": "ssh",
+        "allow_ssh_host": ["github.com:22"],
+        "ssh_key": "laptop",
+        "cwd": fx.cwd,
+        "argv0": "true",
+        "argv": ["true"],
+        "timeout_s": 10
+    });
+    let ssh_denied = require_approval(&fx.client, "RunStart", ssh_run.clone()).await;
+    assert_eq!(ssh_denied["scope"]["action"], "run_session");
+    let mut ssh_ok = ssh_run;
+    ssh_ok["approval"] = sign_challenge(&ssh_denied, &key_id, &seed);
     let started = fx
         .client
-        .call(
-            "RunStart",
-            json!({
-                "profile": "ssh",
-                "allow_ssh_host": ["github.com:22"],
-                "ssh_key": "laptop",
-                "cwd": fx.cwd,
-                "argv0": "true",
-                "timeout_s": 10,
-                "approval": sign_challenge(&ch_ssh_run, &key_id, &seed)
-            }),
-        )
+        .call("RunStart", ssh_ok)
         .await
         .expect("ssh run start");
     fx.client
@@ -481,25 +476,17 @@ async fn paired_device_gates_vault_export_restore_import_rm_and_ssh_session() {
         .expect("end");
 
     // 5. Rm succeeds with vault_passphrase + signed approval
-    let ch_rm = fx
-        .client
-        .call(
-            "ApprovalChallenge",
-            json!({ "action": "rm", "path_or_ref": "openai" }),
-        )
-        .await
-        .expect("ch rm");
-    fx.client
-        .call(
-            "Rm",
-            json!({
-                "name": "openai",
-                "vault_passphrase": "test-pass",
-                "approval": sign_challenge(&ch_rm, &key_id, &seed)
-            }),
-        )
-        .await
-        .expect("rm");
+    call_signed(
+        &fx.client,
+        "Rm",
+        json!({
+            "name": "openai",
+            "vault_passphrase": "test-pass"
+        }),
+        &key_id,
+        &seed,
+    )
+    .await;
 
     fx.guard.kill();
 }
@@ -523,34 +510,25 @@ async fn adversarial_replay_expiry_tamper_and_daemon_restart_invalidate_challeng
         .await
         .expect("pair");
 
+    let export_body = json!({
+        "vault_passphrase": "test-pass",
+        "export_passphrase": EXPORT_PASS
+    });
+
     // 1. Replay after PASS fails
-    let ch1 = fx
-        .client
-        .call("ApprovalChallenge", json!({ "action": "vault_export" }))
-        .await
-        .expect("ch1");
+    let ch1 = require_approval(&fx.client, "VaultExport", export_body.clone()).await;
     let sub1 = sign_challenge(&ch1, &key_id, &seed);
+    let mut first = export_body.clone();
+    first["approval"] = sub1.clone();
     fx.client
-        .call(
-            "VaultExport",
-            json!({
-                "vault_passphrase": "test-pass",
-                "export_passphrase": "exp",
-                "approval": sub1.clone()
-            }),
-        )
+        .call("VaultExport", first)
         .await
         .expect("first use ok");
+    let mut replay = export_body.clone();
+    replay["approval"] = sub1;
     let replay_err = fx
         .client
-        .call(
-            "VaultExport",
-            json!({
-                "vault_passphrase": "test-pass",
-                "export_passphrase": "exp",
-                "approval": sub1
-            }),
-        )
+        .call("VaultExport", replay)
         .await
         .expect_err("replay after pass must fail");
     assert!(
@@ -559,93 +537,68 @@ async fn adversarial_replay_expiry_tamper_and_daemon_restart_invalidate_challeng
     );
 
     // 2. Replay after FAIL (wrong key_id / bad sig) also burns the nonce
-    let ch2 = fx
-        .client
-        .call("ApprovalChallenge", json!({ "action": "vault_export" }))
-        .await
-        .expect("ch2");
+    let ch2 = require_approval(&fx.client, "VaultExport", export_body.clone()).await;
     let bad_sub2 = sign_challenge(&ch2, &wrong_key_id, &wrong_seed);
+    let mut wrong = export_body.clone();
+    wrong["approval"] = bad_sub2;
     let err_wrong_key = fx
         .client
-        .call(
-            "VaultExport",
-            json!({
-                "vault_passphrase": "test-pass",
-                "export_passphrase": "exp",
-                "approval": bad_sub2
-            }),
-        )
+        .call("VaultExport", wrong)
         .await
         .expect_err("wrong key must fail");
     assert!(err_wrong_key.to_string().contains("DENIED_POLICY"));
     let good_sub2 = sign_challenge(&ch2, &key_id, &seed);
+    let mut burned = export_body.clone();
+    burned["approval"] = good_sub2;
     let err_burned = fx
         .client
-        .call(
-            "VaultExport",
-            json!({
-                "vault_passphrase": "test-pass",
-                "export_passphrase": "exp",
-                "approval": good_sub2
-            }),
-        )
+        .call("VaultExport", burned)
         .await
         .expect_err("nonce must be burned after failed attempt");
     assert!(err_burned.to_string().contains("DENIED_POLICY"));
 
     // 3. Modified field (vault_id / host / action / requester_uid) in signed payload fails
-    let ch3 = fx
-        .client
-        .call("ApprovalChallenge", json!({ "action": "vault_export" }))
-        .await
-        .expect("ch3");
+    let ch3 = require_approval(&fx.client, "VaultExport", export_body.clone()).await;
     let mut tampered_ch3 = ch3.clone();
     tampered_ch3["vault_id"] = json!("00000000000000000000000000000000");
     let tampered_sub = sign_challenge(&tampered_ch3, &key_id, &seed);
-    assert!(fx
-        .client
-        .call(
-            "VaultExport",
-            json!({
-                "vault_passphrase": "test-pass",
-                "export_passphrase": "exp",
-                "approval": tampered_sub
-            }),
-        )
-        .await
-        .is_err());
+    let mut tampered = export_body.clone();
+    tampered["approval"] = tampered_sub;
+    assert!(fx.client.call("VaultExport", tampered).await.is_err());
 
-    // 4. Expired challenge fails
+    // 4. Expired challenge fails. Re-issue the daemon's exact scope with a 1s TTL.
+    let ch_live = require_approval(&fx.client, "VaultExport", export_body.clone()).await;
+    let scope = &ch_live["scope"];
     let ch_exp = fx
         .client
         .call(
             "ApprovalChallenge",
-            json!({ "action": "vault_export", "ttl_s": 1 }),
+            json!({
+                "action": scope["action"],
+                "host": scope["host"],
+                "repo": scope["repo"],
+                "branch": scope["branch"],
+                "method": scope["method"],
+                "path_or_ref": scope["path_or_ref"],
+                "payload_sha256": scope["payload_sha256"],
+                "ttl_s": 1
+            }),
         )
         .await
         .expect("ch_exp");
     let sub_exp = sign_challenge(&ch_exp, &key_id, &seed);
     tokio::time::sleep(Duration::from_millis(2100)).await;
+    let mut expired = export_body.clone();
+    expired["approval"] = sub_exp;
     let expired_err = fx
         .client
-        .call(
-            "VaultExport",
-            json!({
-                "vault_passphrase": "test-pass",
-                "export_passphrase": "exp",
-                "approval": sub_exp
-            }),
-        )
+        .call("VaultExport", expired)
         .await
         .expect_err("expired challenge must fail");
     assert!(expired_err.to_string().contains("DENIED_POLICY"));
 
     // 5. Daemon restart invalidates previously issued unconsumed challenges
-    let ch_restart = fx
-        .client
-        .call("ApprovalChallenge", json!({ "action": "vault_export" }))
-        .await
-        .expect("ch_restart");
+    let ch_restart = require_approval(&fx.client, "VaultExport", export_body.clone()).await;
     let sub_restart = sign_challenge(&ch_restart, &key_id, &seed);
     fx.guard.kill();
 
@@ -655,15 +608,10 @@ async fn adversarial_replay_expiry_tamper_and_daemon_restart_invalidate_challeng
     ensure_unlocked(&client2, "test-pass")
         .await
         .expect("re-unlock");
+    let mut restart = export_body;
+    restart["approval"] = sub_restart;
     let restart_err = client2
-        .call(
-            "VaultExport",
-            json!({
-                "vault_passphrase": "test-pass",
-                "export_passphrase": "exp",
-                "approval": sub_restart
-            }),
-        )
+        .call("VaultExport", restart)
         .await
         .expect_err("challenge issued before daemon restart must be invalid");
     assert!(restart_err.to_string().contains("DENIED_POLICY"));

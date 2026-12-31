@@ -6,9 +6,13 @@ set -eu
 
 deb=${1:-}
 if [ -z "$deb" ] || [ ! -f "$deb" ]; then
-    echo "usage: $0 path/to/buttersauce-vault_1.0.0_amd64.deb" >&2
+    echo "usage: $0 path/to/buttersauce-vault_1.0.1_amd64.deb" >&2
     exit 1
 fi
+case "$deb" in
+    /*) ;;
+    *) deb=$(CDPATH= cd -- "$(dirname "$deb")" && pwd)/$(basename "$deb") ;;
+esac
 
 workdir=/tmp/bsv-m4
 if [ ! -f "$workdir/org-pubkey" ] || [ ! -f "$workdir/org-policy.bsvpolicy" ]; then
@@ -38,7 +42,7 @@ useradd -m -s /bin/bash bsvuser2 || true
 usermod -aG bsv-users bsvuser1
 usermod -aG bsv-users bsvuser2
 
-export BSV_PASSPHRASE=m3-vm-pass
+export BSV_PASSPHRASE=m3-vm-passphrase
 runuser -u bsvuser1 -- env BSV_PASSPHRASE="$BSV_PASSPHRASE" bsv init
 runuser -u bsvuser1 -- env BSV_PASSPHRASE="$BSV_PASSPHRASE" bsv unlock
 

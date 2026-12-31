@@ -1,8 +1,20 @@
 #!/bin/sh
 set -e
 
+unload_apparmor_profile() {
+    dest=/etc/apparmor.d/buttersauce-vault-bwrap
+    if [ -f "$dest" ] && command -v apparmor_parser >/dev/null 2>&1; then
+        apparmor_parser -R "$dest" || true
+    fi
+}
+
 if [ "$1" = "remove" ] || [ "$1" = "upgrade" ] || [ "$1" = "deconfigure" ]; then
-    if command -v systemctl >/dev/null 2>&1; then
+    if [ -d /run/systemd/system ]; then
+        systemctl stop buttersauce-vaultd.service || true
+        if [ "$1" = "remove" ]; then
+            systemctl disable buttersauce-vaultd.service || true
+        fi
+    elif command -v systemctl >/dev/null 2>&1; then
         systemctl stop buttersauce-vaultd.service || true
         if [ "$1" = "remove" ]; then
             systemctl disable buttersauce-vaultd.service || true
@@ -11,9 +23,7 @@ if [ "$1" = "remove" ] || [ "$1" = "upgrade" ] || [ "$1" = "deconfigure" ]; then
 fi
 
 if [ "$1" = "remove" ]; then
-    if [ -f /etc/apparmor.d/buttersauce-vault-bwrap ] && command -v apparmor_parser >/dev/null 2>&1; then
-        apparmor_parser -R /etc/apparmor.d/buttersauce-vault-bwrap || true
-    fi
+    unload_apparmor_profile
 fi
 
 exit 0

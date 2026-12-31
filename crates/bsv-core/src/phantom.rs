@@ -4,7 +4,7 @@ const ALPH: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012345
 
 fn random_fill(len: usize) -> String {
     let mut out = String::with_capacity(len);
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rngs::OsRng;
     for _ in 0..len {
         let idx = (rng.next_u32() as usize) % ALPH.len();
         out.push(ALPH[idx] as char);
@@ -12,56 +12,40 @@ fn random_fill(len: usize) -> String {
     out
 }
 
+/// Shortest credential the vault accepts. Shorter values cannot be told apart
+/// from ordinary response content.
+pub const MIN_SECRET_LEN: usize = 12;
+
 fn with_marker(prefix: &str, total_len: usize) -> String {
     let marker = "BSV";
-    let keep = prefix.len();
-    if total_len <= keep + marker.len() {
-        let mut s = prefix.to_string();
-        s.push_str(marker);
-        s.truncate(total_len.max(keep));
-        while s.len() < total_len {
-            s.push('X');
-        }
-        return s;
-    }
-    let rest = total_len - keep - marker.len();
+    let rest = total_len
+        .saturating_sub(prefix.len() + marker.len())
+        .clamp(20, 64);
     format!("{prefix}{marker}{}", random_fill(rest))
 }
 
-/// Format-preserving phantom token. Never equals the original.
+/// Format-preserving phantom token. Only well-known public provider prefixes
+/// are copied; no other bytes of the secret appear in the phantom.
 pub fn phantom_for(secret: &str) -> String {
-    let len = secret.len().max(8);
-    if secret.starts_with("ghp_") {
-        return with_marker("ghp_", len);
-    }
-    if secret.starts_with("gho_") {
-        return with_marker("gho_", len);
-    }
-    if secret.starts_with("ghu_") {
-        return with_marker("ghu_", len);
-    }
-    if secret.starts_with("ghs_") {
-        return with_marker("ghs_", len);
-    }
-    if secret.starts_with("github_pat_") {
-        return with_marker("github_pat_", len);
-    }
-    if secret.starts_with("sk-ant-") {
-        return with_marker("sk-ant-", len);
-    }
-    if secret.starts_with("sk-proj-") {
-        return with_marker("sk-proj-", len);
-    }
-    if secret.starts_with("sk-") {
-        return with_marker("sk-", len);
-    }
-    let prefix_len = secret
-        .char_indices()
-        .nth(4)
-        .map(|(idx, _)| idx)
-        .unwrap_or(secret.len().min(4));
-    let prefix = &secret[..prefix_len.min(secret.len())];
-    with_marker(prefix, len)
+    const KNOWN: &[&str] = &[
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "sk-ant-",
+        "sk-proj-",
+        "sk-or-",
+        "sk-",
+        "AIza",
+    ];
+    let prefix = KNOWN
+        .iter()
+        .find(|prefix| secret.starts_with(**prefix))
+        .copied()
+        .unwrap_or("");
+    with_marker(prefix, secret.len())
 }
 
 pub fn contains_token(haystack: &[u8], token: &str) -> bool {
@@ -71,29 +55,6 @@ pub fn contains_token(haystack: &[u8], token: &str) -> bool {
     haystack
         .windows(token.len())
         .any(|window| window == token.as_bytes())
-}
-
-pub fn replace_token(haystack: &[u8], from: &str, to: &str) -> Vec<u8> {
-    if from.is_empty() {
-        return haystack.to_vec();
-    }
-    let mut out = Vec::with_capacity(haystack.len());
-    let mut i = 0;
-    let from_b = from.as_bytes();
-    while i < haystack.len() {
-        if i + from_b.len() <= haystack.len() && &haystack[i..i + from_b.len()] == from_b {
-            out.extend_from_slice(to.as_bytes());
-            i += from_b.len();
-        } else {
-            out.push(haystack[i]);
-            i += 1;
-        }
-    }
-    out
-}
-
-pub fn redact_token(haystack: &[u8], secret: &str) -> Vec<u8> {
-    replace_token(haystack, secret, "[BSV-REDACTED]")
 }
 
 /// Cryptographically random lowercase hex string of `byte_len` bytes.
@@ -155,6 +116,7 @@ pub fn decode_base64_std(input: &str) -> Option<Vec<u8>> {
 }
 
 const B64_STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+#[cfg(test)]
 const B64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 fn encode_base64(input: &[u8], table: &[u8; 64], pad: bool) -> String {
@@ -180,265 +142,568 @@ fn encode_base64(input: &[u8], table: &[u8; 64], pad: bool) -> String {
     out
 }
 
-fn percent_encode_non_unreserved(input: &str, uppercase: bool) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.bytes() {
-        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
-        if unreserved {
-            out.push(byte as char);
-        } else if uppercase {
-            out.push_str(&format!("%{byte:02X}"));
-        } else {
-            out.push_str(&format!("%{byte:02x}"));
-        }
+/// Longest needle kept per encoding. A prefix of this length is unique enough
+/// and bounds the scanner's holdback for very long tokens.
+const MAX_NEEDLE: usize = 64;
+
+fn fold_b64(b: u8) -> u8 {
+    match b {
+        b'-' => b'+',
+        b'_' => b'/',
+        other => other,
     }
-    out
 }
 
-/// Build deterministic literal scrub needles for a secret (raw bytes plus exact
-/// and 3-alignment shifted Base64 variants + URL-encoded variants for tokens >= 12 bytes).
-///
-/// Covers:
-/// - Exact raw secret bytes
-/// - Standard (RFC 4648) and URL-safe unpadded Base64 at byte alignment offsets `pad = 0, 1, 2`
-///   by isolating the prefix/suffix-invariant interior characters (`start = 0` for `pad = 0`,
-///   `start = 4` for `pad in {1, 2}`, `end = ((pad + len) / 3) * 4`). This catches secrets
-///   embedded after arbitrary prefixes (e.g., `"oauth2:"`, `"user:"`, `"x-access-token:"`)
-///   and before arbitrary suffixes while leaving at most 1–2 mixed boundary bytes at the edges.
-/// - Uppercase and lowercase percent-encoded forms.
-///
-/// Outside literal matching: hex encodings, JSON `\uXXXX` escapes, custom/compressed encodings,
-/// or deliberate multi-part substring exfiltration.
-pub fn scrub_needles_for(secret: &str) -> Vec<Vec<u8>> {
-    if secret.is_empty() {
-        return Vec::new();
+fn is_wrap_space(b: u8) -> bool {
+    matches!(b, b'\n' | b'\r' | b'\t' | b' ' | 0x0b | 0x0c)
+}
+
+fn push_needle(out: &mut Vec<Vec<u8>>, mut needle: Vec<u8>) {
+    needle.truncate(MAX_NEEDLE);
+    if !needle.is_empty() && !out.contains(&needle) {
+        out.push(needle);
     }
-    let mut needles = vec![secret.as_bytes().to_vec()];
+}
+
+/// Literal needles for one secret: raw bytes, lowercase hex, and the
+/// alignment-invariant interior of its Base64 form at all three offsets.
+/// Percent-encoding, JSON escaping and line wrapping are undone by the
+/// decoder in front of the matcher, so they need no needles of their own.
+pub fn scrub_needles_for(secret: &str) -> Vec<Vec<u8>> {
     let raw = secret.as_bytes();
-    if raw.len() >= 12 {
-        // Full exact padded/unpadded Base64 (captures trailing chars cleanly when unshifted)
-        for variant in [
-            encode_base64(raw, B64_STD, true),
-            encode_base64(raw, B64_URL, false),
-            percent_encode_non_unreserved(secret, true),
-            percent_encode_non_unreserved(secret, false),
-        ] {
-            let bytes = variant.into_bytes();
-            if bytes.len() >= 12 && !needles.contains(&bytes) {
-                needles.push(bytes);
-            }
-        }
-        // 3-alignment invariant interior Base64 slices for pad in {0, 1, 2}
-        for pad in 0..=2usize {
-            let mut buf = Vec::with_capacity(pad + raw.len());
-            buf.resize(pad, 0u8);
-            buf.extend_from_slice(raw);
-            let start_char = if pad == 0 { 0 } else { 4 };
-            let end_char = ((pad + raw.len()) / 3) * 4;
-            if end_char >= start_char + 12 {
-                for table in [B64_STD, B64_URL] {
-                    let encoded = encode_base64(&buf, table, false);
-                    if end_char <= encoded.len() {
-                        let slice = encoded.as_bytes()[start_char..end_char].to_vec();
-                        if slice.len() >= 12 && !needles.contains(&slice) {
-                            needles.push(slice);
-                        }
-                    }
-                }
-            }
-        }
+    let mut needles = Vec::new();
+    if raw.is_empty() {
+        return needles;
+    }
+    push_needle(&mut needles, raw.to_vec());
+    if raw.len() < 8 {
+        return needles;
+    }
+    push_needle(&mut needles, hex::encode(raw).into_bytes());
+    push_needle(&mut needles, hex::encode_upper(raw).into_bytes());
+    for pad in 0..=2usize {
+        let mut buf = vec![0u8; pad];
+        buf.extend_from_slice(raw);
+        let encoded = encode_base64(&buf, B64_STD, false).into_bytes();
+        // Skip the leading characters that mix in prefix bits and the trailing
+        // character that mixes in suffix bits.
+        let start = (pad * 8).div_ceil(6);
+        let end = ((pad + raw.len()) * 8) / 6;
+        push_needle(&mut needles, encoded[start..end].to_vec());
     }
     needles
 }
 
-/// Streaming secret scrubber that holds back only a trailing partial prefix match,
-/// so normal chunks (e.g. SSE `data:` frames) flush immediately without delay.
+/// Aho-Corasick automaton compiled to a dense transition table.
+struct Automaton {
+    table: Vec<[u32; 256]>,
+    depth: Vec<u32>,
+    hit: Vec<bool>,
+    max_len: usize,
+}
+
+impl Automaton {
+    fn new(needles: &[Vec<u8>]) -> Self {
+        const NONE: u32 = u32::MAX;
+        let mut table = vec![[NONE; 256]];
+        let mut depth = vec![0u32];
+        let mut hit = vec![false];
+        for needle in needles {
+            let mut node = 0usize;
+            for &b in needle {
+                let next = table[node][b as usize];
+                node = if next == NONE {
+                    let id = table.len();
+                    table.push([NONE; 256]);
+                    depth.push(depth[node] + 1);
+                    hit.push(false);
+                    table[node][b as usize] = id as u32;
+                    id
+                } else {
+                    next as usize
+                };
+            }
+            if node != 0 {
+                hit[node] = true;
+            }
+        }
+        let mut fail = vec![0u32; table.len()];
+        let mut queue = std::collections::VecDeque::new();
+        for slot in table[0].iter_mut() {
+            if *slot == NONE {
+                *slot = 0;
+            } else {
+                queue.push_back(*slot as usize);
+            }
+        }
+        while let Some(node) = queue.pop_front() {
+            let f = fail[node] as usize;
+            if hit[f] {
+                hit[node] = true;
+            }
+            for b in 0..256 {
+                let next = table[node][b];
+                if next == NONE {
+                    table[node][b] = table[f][b];
+                } else {
+                    fail[next as usize] = table[f][b];
+                    queue.push_back(next as usize);
+                }
+            }
+        }
+        Self {
+            table,
+            depth,
+            hit,
+            max_len: needles.iter().map(Vec::len).max().unwrap_or(0),
+        }
+    }
+}
+
+/// Compiled matcher shared by every response in a session.
+pub struct SecretMatcher {
+    raw: Automaton,
+    decoded: Automaton,
+    empty: bool,
+}
+
+impl SecretMatcher {
+    pub fn new(secrets: &[&str]) -> std::sync::Arc<Self> {
+        let mut raw = Vec::new();
+        let mut decoded = Vec::new();
+        for secret in secrets {
+            for needle in scrub_needles_for(secret) {
+                let norm: Vec<u8> = needle
+                    .iter()
+                    .copied()
+                    .filter(|b| !is_wrap_space(*b))
+                    .map(fold_b64)
+                    .collect();
+                push_needle(&mut decoded, norm);
+                push_needle(&mut raw, needle);
+            }
+        }
+        std::sync::Arc::new(Self {
+            empty: raw.is_empty(),
+            raw: Automaton::new(&raw),
+            decoded: Automaton::new(&decoded),
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.empty
+    }
+
+    pub fn contains(&self, data: &[u8]) -> bool {
+        if self.empty {
+            return false;
+        }
+        let mut scan = Scanner::new();
+        scan.feed(self, data, 0)
+    }
+}
+
+/// One matcher lane with the raw offsets of its most recent input bytes.
+struct Lane {
+    state: u32,
+    offsets: std::collections::VecDeque<u64>,
+}
+
+impl Lane {
+    fn new() -> Self {
+        Self {
+            state: 0,
+            offsets: std::collections::VecDeque::new(),
+        }
+    }
+
+    #[inline]
+    fn step(&mut self, auto: &Automaton, b: u8, offset: u64) -> bool {
+        self.state = auto.table[self.state as usize][b as usize];
+        if self.state == 0 {
+            if !self.offsets.is_empty() {
+                self.offsets.clear();
+            }
+            return false;
+        }
+        self.offsets.push_back(offset);
+        if self.offsets.len() > auto.max_len {
+            self.offsets.pop_front();
+        }
+        auto.hit[self.state as usize]
+    }
+
+    fn start(&self, auto: &Automaton) -> Option<u64> {
+        let depth = auto.depth[self.state as usize] as usize;
+        if depth == 0 {
+            return None;
+        }
+        self.offsets
+            .get(self.offsets.len().saturating_sub(depth))
+            .copied()
+    }
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    (b as char).to_digit(16).map(|d| d as u8)
+}
+
+/// Incremental single-pass percent decoder.
+#[derive(Default)]
+struct PercentDecoder {
+    held: Vec<u8>,
+    at: u64,
+}
+
+impl PercentDecoder {
+    fn push(&mut self, b: u8, at: u64, out: &mut Vec<(u8, u64)>) {
+        match self.held.len() {
+            0 => {
+                if b == b'%' {
+                    self.held.push(b);
+                    self.at = at;
+                } else {
+                    out.push((b, at));
+                }
+            }
+            1 if hex_val(b).is_some() => self.held.push(b),
+            2 if hex_val(b).is_some() => {
+                let v = hex_val(self.held[1]).unwrap_or(0) * 16 + hex_val(b).unwrap_or(0);
+                self.held.clear();
+                out.push((v, self.at));
+            }
+            _ => {
+                for h in self.held.drain(..) {
+                    out.push((h, self.at));
+                }
+                self.push(b, at, out);
+            }
+        }
+    }
+}
+
+/// Incremental JSON string unescaper. Doubled backslashes (JSON nested inside
+/// a JSON string) are collapsed so `\\n` is treated like `\n`.
+#[derive(Default)]
+struct JsonDecoder {
+    held: Vec<u8>,
+    at: u64,
+}
+
+impl JsonDecoder {
+    fn push(&mut self, b: u8, at: u64, out: &mut Vec<(u8, u64)>) {
+        match self.held.len() {
+            0 => {
+                if b == b'\\' {
+                    self.held.push(b);
+                    self.at = at;
+                } else {
+                    out.push((b, at));
+                }
+            }
+            1 => {
+                let mapped = match b {
+                    b'\\' => return,
+                    b'n' => b'\n',
+                    b'r' => b'\r',
+                    b't' => b'\t',
+                    b'b' | b'f' => b' ',
+                    b'u' => {
+                        self.held.push(b);
+                        return;
+                    }
+                    other => other,
+                };
+                self.held.clear();
+                out.push((mapped, self.at));
+            }
+            n => {
+                if hex_val(b).is_none() {
+                    for h in self.held.drain(..) {
+                        out.push((h, self.at));
+                    }
+                    self.push(b, at, out);
+                    return;
+                }
+                self.held.push(b);
+                if n == 5 {
+                    let v = self.held[2..].iter().fold(0u32, |acc, h| {
+                        acc * 16 + u32::from(hex_val(*h).unwrap_or(0))
+                    });
+                    self.held.clear();
+                    out.push((u8::try_from(v).unwrap_or(0xff), self.at));
+                }
+            }
+        }
+    }
+}
+
+struct Scanner {
+    raw: Lane,
+    decoded: Lane,
+    pct1: PercentDecoder,
+    pct2: PercentDecoder,
+    json: JsonDecoder,
+    a: Vec<(u8, u64)>,
+    b: Vec<(u8, u64)>,
+    c: Vec<(u8, u64)>,
+}
+
+impl Scanner {
+    fn new() -> Self {
+        Self {
+            raw: Lane::new(),
+            decoded: Lane::new(),
+            pct1: PercentDecoder::default(),
+            pct2: PercentDecoder::default(),
+            json: JsonDecoder::default(),
+            a: Vec::with_capacity(8),
+            b: Vec::with_capacity(8),
+            c: Vec::with_capacity(8),
+        }
+    }
+
+    fn feed(&mut self, m: &SecretMatcher, data: &[u8], base: u64) -> bool {
+        for (i, &byte) in data.iter().enumerate() {
+            let at = base + i as u64;
+            if self.raw.step(&m.raw, byte, at) {
+                return true;
+            }
+            if byte != b'%'
+                && byte != b'\\'
+                && self.pct1.held.is_empty()
+                && self.pct2.held.is_empty()
+                && self.json.held.is_empty()
+            {
+                if !is_wrap_space(byte) && self.decoded.step(&m.decoded, fold_b64(byte), at) {
+                    return true;
+                }
+                continue;
+            }
+            self.pct1.push(byte, at, &mut self.a);
+            for &(b, o) in &self.a {
+                self.pct2.push(b, o, &mut self.b);
+            }
+            self.a.clear();
+            for &(b, o) in &self.b {
+                self.json.push(b, o, &mut self.c);
+            }
+            self.b.clear();
+            for &(b, o) in &self.c {
+                if !is_wrap_space(b) && self.decoded.step(&m.decoded, fold_b64(b), o) {
+                    return true;
+                }
+            }
+            self.c.clear();
+        }
+        false
+    }
+
+    fn hold_from(&self, m: &SecretMatcher) -> Option<u64> {
+        match (self.raw.start(&m.raw), self.decoded.start(&m.decoded)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+}
+
+/// Upper bound on bytes held back while a partial match is in progress.
+const MAX_HOLDBACK: usize = 16 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ScanVerdict {
+    /// A secret, or one of its encodings, appeared in the stream.
+    Reflected,
+    /// A partial match stayed open longer than the scanner will buffer.
+    Unscannable,
+}
+
+/// Streaming fail-closed scanner. Bytes that could begin a secret are held
+/// back until the match is resolved, so no part of a detected secret is ever
+/// released. All other bytes pass through immediately.
 pub struct StreamScrubber {
-    needles: Vec<Vec<u8>>,
+    matcher: std::sync::Arc<SecretMatcher>,
+    scan: Scanner,
     pending: Vec<u8>,
+    pending_at: u64,
+    seen: u64,
+    failed: bool,
 }
 
 impl StreamScrubber {
     pub fn new(secrets: &[&str]) -> Self {
-        let mut needles = Vec::new();
-        for secret in secrets {
-            for needle in scrub_needles_for(secret) {
-                if !needles.contains(&needle) {
-                    needles.push(needle);
-                }
-            }
-        }
-        // Sort longest-first so overlapping variants redact cleanly.
-        needles.sort_by_key(|n| std::cmp::Reverse(n.len()));
+        Self::with_matcher(SecretMatcher::new(secrets))
+    }
+
+    pub fn with_matcher(matcher: std::sync::Arc<SecretMatcher>) -> Self {
         Self {
-            needles,
+            matcher,
+            scan: Scanner::new(),
             pending: Vec::new(),
+            pending_at: 0,
+            seen: 0,
+            failed: false,
         }
     }
 
-    pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
-        if self.needles.is_empty() {
-            return chunk.to_vec();
+    pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<u8>, ScanVerdict> {
+        if self.failed {
+            return Err(ScanVerdict::Reflected);
         }
+        if self.matcher.is_empty() {
+            return Ok(chunk.to_vec());
+        }
+        let hit = self.scan.feed(&self.matcher, chunk, self.seen);
+        self.seen += chunk.len() as u64;
+        if hit {
+            return self.fail(ScanVerdict::Reflected);
+        }
+        let keep_from = self.scan.hold_from(&self.matcher).unwrap_or(self.seen);
         self.pending.extend_from_slice(chunk);
-        self.redact_pending();
-        let hold = self.trailing_prefix_hold_len();
-        let emit_len = self.pending.len() - hold;
-        let out = self.pending[..emit_len].to_vec();
-        self.pending.drain(..emit_len);
-        out
+        let release = (keep_from.saturating_sub(self.pending_at) as usize).min(self.pending.len());
+        if self.pending.len() - release > MAX_HOLDBACK {
+            return self.fail(ScanVerdict::Unscannable);
+        }
+        let rest = self.pending.split_off(release);
+        self.pending_at += release as u64;
+        Ok(std::mem::replace(&mut self.pending, rest))
     }
 
+    fn fail(&mut self, verdict: ScanVerdict) -> Result<Vec<u8>, ScanVerdict> {
+        use zeroize::Zeroize;
+        self.failed = true;
+        self.pending.zeroize();
+        Err(verdict)
+    }
+
+    /// Release the held tail once the stream has ended cleanly.
     pub fn finish(&mut self) -> Vec<u8> {
-        if self.pending.is_empty() {
-            return Vec::new();
-        }
-        self.redact_pending();
         std::mem::take(&mut self.pending)
-    }
-
-    fn redact_pending(&mut self) {
-        for needle in &self.needles {
-            self.pending = replace_bytes(&self.pending, needle, b"[BSV-REDACTED]");
-        }
-    }
-
-    fn trailing_prefix_hold_len(&self) -> usize {
-        let mut max_hold = 0usize;
-        let len = self.pending.len();
-        for needle in &self.needles {
-            let limit = (needle.len().saturating_sub(1)).min(len);
-            for k in (1..=limit).rev() {
-                if k <= max_hold {
-                    break;
-                }
-                if self.pending[len - k..] == needle[..k] {
-                    max_hold = k;
-                    break;
-                }
-            }
-        }
-        max_hold
     }
 }
 
-fn replace_bytes(haystack: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
-    if from.is_empty() || haystack.len() < from.len() {
-        return haystack.to_vec();
+impl Drop for StreamScrubber {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.pending.zeroize();
     }
-    let mut out = Vec::with_capacity(haystack.len());
-    let mut i = 0;
-    while i < haystack.len() {
-        if i + from.len() <= haystack.len() && &haystack[i..i + from.len()] == from {
-            out.extend_from_slice(to);
-            i += from.len();
-        } else {
-            out.push(haystack[i]);
-            i += 1;
-        }
-    }
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn stream_scrubber_redacts_split_chunks_and_flushes_normal_sse_immediately() {
-        let secret = "ghp_realStreamScrubCanaryToken99";
-        let mut scrubber = StreamScrubber::new(&[secret]);
-        // Normal SSE event has zero prefix match -> zero holdback -> immediate flush
-        let normal = b"data: {\"delta\":\"hello world\"}\n\n";
-        let out = scrubber.push(normal);
-        assert_eq!(out, normal);
+    const SECRET: &str = "ghp_realStreamScrubCanaryToken99xyz0";
 
-        // Secret split across two chunks
-        let (h1, h2) = secret.split_at(14);
-        let c1 = format!("data: {{\"leak\":\"{h1}");
-        let c2 = format!("{h2}\"}}\n\n");
-        let mut assembled = scrubber.push(c1.as_bytes());
-        assert!(
-            !String::from_utf8_lossy(&assembled).contains(h1),
-            "partial secret prefix must be held back"
-        );
-        assembled.extend_from_slice(&scrubber.push(c2.as_bytes()));
-        assembled.extend_from_slice(&scrubber.finish());
-        let text = String::from_utf8_lossy(&assembled);
-        assert!(text.contains("[BSV-REDACTED]"), "{text}");
-        assert!(!text.contains(secret), "{text}");
+    fn scan(data: &[u8], step: usize) -> (Vec<u8>, bool) {
+        let mut s = StreamScrubber::new(&[SECRET]);
+        let mut out = Vec::new();
+        for chunk in data.chunks(step) {
+            match s.push(chunk) {
+                Ok(bytes) => out.extend(bytes),
+                Err(_) => return (out, true),
+            }
+        }
+        out.extend(s.finish());
+        (out, false)
+    }
+
+    fn wrap(text: &str, width: usize, sep: &str) -> String {
+        text.as_bytes()
+            .chunks(width)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join(sep)
+    }
+
+    fn pct(data: &[u8]) -> String {
+        data.iter().map(|b| format!("%{b:02X}")).collect()
     }
 
     #[test]
-    fn stream_scrubber_redacts_base64_and_url_encoded_secret_variants() {
-        let secret = "sk-ant-real+Token/Value=123456";
-        let std_b64 = encode_base64(secret.as_bytes(), B64_STD, true);
-        let url_b64 = encode_base64(secret.as_bytes(), B64_URL, false);
-        let url_enc = percent_encode_non_unreserved(secret, true);
-        let mut scrubber = StreamScrubber::new(&[secret]);
-        let payload = format!("b64={std_b64}&ub64={url_b64}&url={url_enc}");
-        let mut out = scrubber.push(payload.as_bytes());
-        out.extend_from_slice(&scrubber.finish());
-        let text = String::from_utf8_lossy(&out);
-        assert!(!text.contains(&std_b64), "{text}");
-        assert!(!text.contains(&url_b64), "{text}");
-        assert!(!text.contains(&url_enc), "{text}");
-        assert!(!text.contains(secret), "{text}");
-        assert!(text.contains("[BSV-REDACTED]"), "{text}");
-    }
-
-    #[test]
-    fn stream_scrubber_redacts_shifted_base64_and_preserves_unrelated_base64() {
-        let secret = "ghp_0123456789abcdef0123456789abcdef0123";
-        let mut scrubber = StreamScrubber::new(&[secret]);
-
-        // pad=1 alignment: 7-byte prefix "oauth2:"
-        let shifted_pad1 = encode_base64(format!("oauth2:{secret}").as_bytes(), B64_STD, true);
-        // pad=2 alignment: 5-byte prefix "user:"
-        let shifted_pad2 = encode_base64(format!("user:{secret}!").as_bytes(), B64_STD, true);
-        // URL-safe shifted alignment: 7-byte prefix "oauth2:"
-        let shifted_url = encode_base64(format!("oauth2:{secret}").as_bytes(), B64_URL, false);
-        // Unrelated ordinary Base64 text must pass through untouched
-        let unrelated = encode_base64(
-            b"hello ordinary unrelated base64 payload 123456",
+    fn detects_every_encoding_across_chunk_boundaries() {
+        let b64 = encode_base64(
+            format!("{}{SECRET}\n", "#".repeat(31)).as_bytes(),
             B64_STD,
             true,
         );
-
-        // Stream across arbitrary chunk boundaries
-        let full = format!("a={shifted_pad1}\nb={shifted_pad2}\nc={shifted_url}\nok={unrelated}\n");
-        let mut out = Vec::new();
-        for chunk in full.as_bytes().chunks(13) {
-            out.extend_from_slice(&scrubber.push(chunk));
+        let mut cases = vec![
+            SECRET.to_string(),
+            pct(SECRET.as_bytes()),
+            pct(pct(SECRET.as_bytes()).as_bytes()),
+            hex::encode(SECRET),
+            hex::encode_upper(SECRET),
+            encode_base64(SECRET.as_bytes(), B64_STD, true),
+            encode_base64(format!("\u{7f}\u{7f}{SECRET}").as_bytes(), B64_URL, false),
+            SECRET
+                .bytes()
+                .map(|b| format!("\\u{b:04x}"))
+                .collect::<String>(),
+        ];
+        for prefix in ["oauth2:", "user:", "x-access-token:"] {
+            cases.push(encode_base64(
+                format!("{prefix}{SECRET}!").as_bytes(),
+                B64_STD,
+                true,
+            ));
         }
-        out.extend_from_slice(&scrubber.finish());
-        let text = String::from_utf8_lossy(&out);
+        for width in [60, 64, 76] {
+            for sep in [
+                "\n",
+                "\r\n",
+                "\\n",
+                "\\r\\n",
+                "\\u000a",
+                "\\u000D\\u000A",
+                "\\\\n",
+                "%0A",
+            ] {
+                cases.push(wrap(&b64, width, sep));
+            }
+        }
+        for case in cases {
+            let doc = format!("{{\"content\":\"{case}\"}}");
+            for step in [1, 7, 4096] {
+                let (out, hit) = scan(doc.as_bytes(), step);
+                assert!(hit, "missed {case} at step {step}");
+                assert!(out.len() <= 12 + 44, "released too much for {case}");
+            }
+        }
+    }
 
-        assert!(
-            !text.contains(&shifted_pad1),
-            "pad=1 shifted b64 leaked: {text}"
+    #[test]
+    fn holds_back_partial_secret_and_passes_clean_data() {
+        let mut s = StreamScrubber::new(&[SECRET]);
+        let normal = b"data: {\"delta\":\"hello world\"}\n\n";
+        assert_eq!(s.push(normal).unwrap(), normal);
+        let out = s.push(b"leak: ghp_realStr").unwrap();
+        assert_eq!(out, b"leak: ");
+        assert_eq!(
+            s.push(b"eamScrubCanaryToken99xyz0"),
+            Err(ScanVerdict::Reflected)
         );
-        assert!(
-            !text.contains(&shifted_pad2),
-            "pad=2 shifted b64 leaked: {text}"
-        );
-        assert!(
-            !text.contains(&shifted_url),
-            "url shifted b64 leaked: {text}"
-        );
-        let pad1_interior = &shifted_pad1[12..shifted_pad1.len() - 4];
-        let pad2_interior = &shifted_pad2[12..shifted_pad2.len() - 4];
-        assert!(
-            !text.contains(pad1_interior),
-            "pad=1 interior leaked: {text}"
-        );
-        assert!(
-            !text.contains(pad2_interior),
-            "pad=2 interior leaked: {text}"
-        );
-        assert!(
-            text.contains(&unrelated),
-            "unrelated base64 must stay intact: {text}"
-        );
+        assert!(s.finish().is_empty());
+
+        let clean: Vec<u8> = (0..200_000u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+            .collect();
+        let (out, hit) = scan(&clean, 4093);
+        assert!(!hit);
+        assert_eq!(out, clean);
+    }
+
+    #[test]
+    fn endless_partial_match_fails_closed() {
+        let mut s = StreamScrubber::new(&[SECRET]);
+        s.push(b"ghp_re").unwrap();
+        assert_eq!(s.push(&vec![b'\n'; 20_000]), Err(ScanVerdict::Unscannable));
+    }
+
+    #[test]
+    fn phantom_copies_only_public_prefixes() {
+        let p = phantom_for("zzzzSECRETvalue123");
+        assert!(p.starts_with("BSV") && p.len() >= 23);
+        assert!(phantom_for(SECRET).starts_with("ghp_BSV"));
+        assert_ne!(phantom_for(SECRET), phantom_for(SECRET));
     }
 }

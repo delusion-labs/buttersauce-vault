@@ -15,6 +15,8 @@ pub struct SshStored {
     pub openssh: String,
     #[serde(default)]
     pub allowed_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known_hosts: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -25,6 +27,7 @@ pub struct LoadedSshKey {
     pub public_openssh: String,
     pub public_blob: Vec<u8>,
     pub allowed_hosts: Vec<String>,
+    pub known_hosts: Vec<String>,
     seed: Zeroizing<[u8; 32]>,
 }
 
@@ -80,6 +83,7 @@ pub fn store_ssh_secret(
     let stored = SshStored {
         openssh: plain.to_string(),
         allowed_hosts,
+        known_hosts: Vec::new(),
     };
     let encoded = serde_json::to_string(&stored)?;
     Ok(Zeroizing::new(encoded))
@@ -88,7 +92,86 @@ pub fn store_ssh_secret(
 pub fn load_ssh_secret(label: &str, stored: &str) -> Result<LoadedSshKey> {
     let parsed: SshStored =
         serde_json::from_str(stored).map_err(|_| BsvError::msg("stored SSH secret is corrupt"))?;
-    loaded_from_openssh(label, &parsed.openssh, parsed.allowed_hosts)
+    let mut loaded = loaded_from_openssh(label, &parsed.openssh, parsed.allowed_hosts)?;
+    loaded.known_hosts = parsed.known_hosts;
+    Ok(loaded)
+}
+
+/// Attach pinned host keys to an encoded SSH secret.
+pub fn with_known_hosts(stored: &str, raw: &str) -> Result<Zeroizing<String>> {
+    let mut parsed: SshStored =
+        serde_json::from_str(stored).map_err(|_| BsvError::msg("stored SSH secret is corrupt"))?;
+    parsed.known_hosts = parse_known_hosts(raw)?;
+    Ok(Zeroizing::new(serde_json::to_string(&parsed)?))
+}
+
+fn known_host_entry(line: &str) -> Result<(HostPort, String)> {
+    let invalid = || {
+        BsvError::msg(
+            "INVALID: known_hosts lines must be `host keytype base64key` or `[host]:port keytype base64key` without wildcards or markers",
+        )
+    };
+    let mut fields = line.split_whitespace();
+    let (Some(host), Some(kind), Some(blob)) = (fields.next(), fields.next(), fields.next()) else {
+        return Err(invalid());
+    };
+    let target = match host.strip_prefix('[') {
+        Some(rest) => {
+            let (h, p) = rest.split_once("]:").ok_or_else(invalid)?;
+            HostPort {
+                host: h.to_ascii_lowercase(),
+                port: p.parse().map_err(|_| invalid())?,
+            }
+        }
+        None => HostPort {
+            host: host.to_ascii_lowercase(),
+            port: 22,
+        },
+    };
+    if target.host.is_empty()
+        || !target
+            .host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return Err(invalid());
+    }
+    let key = ssh_key::PublicKey::from_openssh(&format!("{kind} {blob}")).map_err(|_| invalid())?;
+    let canonical = key.to_openssh().map_err(|_| invalid())?;
+    let name = if target.port == 22 {
+        target.host.clone()
+    } else {
+        format!("[{}]:{}", target.host, target.port)
+    };
+    Ok((target, format!("{name} {}", canonical.trim())))
+}
+
+/// Validate and canonicalize pinned host keys.
+pub fn parse_known_hosts(raw: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for line in raw.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        out.push(known_host_entry(line)?.1);
+    }
+    if out.len() > 64 {
+        return Err(BsvError::msg("INVALID: at most 64 pinned host keys"));
+    }
+    Ok(out)
+}
+
+/// Pinned host-key lines that apply to the hosts of one session.
+pub fn known_hosts_for(keys: &[LoadedSshKey], allow: &[HostPort]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in keys.iter().flat_map(|k| &k.known_hosts) {
+        if let Ok((target, line)) = known_host_entry(line) {
+            if host_allowed(allow, &target.host, target.port) && !out.contains(&line) {
+                out.push(line);
+            }
+        }
+    }
+    out
 }
 
 pub fn loaded_from_openssh(
@@ -117,6 +200,7 @@ pub fn loaded_from_openssh(
         public_openssh,
         public_blob,
         allowed_hosts,
+        known_hosts: Vec::new(),
         seed: Zeroizing::new(keypair.private.to_bytes()),
     })
 }
@@ -130,6 +214,7 @@ pub fn metadata_from_stored(label: &str, stored: &str) -> Result<serde_json::Val
         "fingerprint": loaded.fingerprint,
         "public_key": loaded.public_openssh,
         "allowed_hosts": loaded.allowed_hosts,
+        "known_hosts": loaded.known_hosts,
     }))
 }
 
@@ -208,10 +293,26 @@ fn ipv4_restricted(ip: Ipv4Addr) -> bool {
         || ip.is_broadcast()
         || ip.is_multicast()
         || ip.octets()[0] == 0
+        // Shared address space (100.64.0.0/10) and reserved space (240.0.0.0/4).
+        || (ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64)
+        || ip.octets()[0] >= 240
 }
 
 fn ipv6_restricted(ip: Ipv6Addr) -> bool {
+    // Addresses that embed an IPv4 address reach that IPv4 host.
+    if let Some(v4) = ip.to_ipv4() {
+        return ipv4_restricted(v4);
+    }
+    let s = ip.segments();
+    let embedded = |hi: u16, lo: u16| Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo));
+    if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        return ipv4_restricted(embedded(s[6], s[7]));
+    }
+    if s[0] == 0x2002 {
+        return ipv4_restricted(embedded(s[1], s[2]));
+    }
     ip.is_loopback()
+        || s[0] & 0xffc0 == 0xfec0
         || ip.is_unique_local()
         || ip.is_unicast_link_local()
         || ip.is_unspecified()
@@ -260,6 +361,32 @@ mod tests {
         store_ssh_secret(ENC, Some("test-key-pass"), Vec::new()).expect("decrypt");
         let bad = store_ssh_secret(ENC, Some("wrong"), Vec::new()).expect_err("bad pass");
         assert!(bad.to_string().contains("decrypt failed"), "{bad}");
+    }
+
+    #[test]
+    fn embedded_and_special_addresses_are_restricted() {
+        for ip in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "100.64.0.1",
+            "169.254.169.254",
+            "240.0.0.1",
+            "::",
+            "::1",
+            "::ffff:127.0.0.1",
+            "::ffff:192.168.1.1",
+            "::10.0.0.1",
+            "64:ff9b::a9fe:a9fe",
+            "2002:7f00:1::",
+            "fd00::1",
+            "fe80::1",
+            "fec0::1",
+        ] {
+            assert!(ip_is_restricted(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["140.82.121.4", "::ffff:140.82.121.4", "2a0a:a440::1"] {
+            assert!(!ip_is_restricted(ip.parse().unwrap()), "{ip}");
+        }
     }
 
     #[test]

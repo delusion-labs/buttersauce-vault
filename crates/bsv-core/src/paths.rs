@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use crate::error::{BsvError, Result};
 
 pub const SYSTEM_GROUP: &str = "bsv-users";
+/// Private group of the daemon account. Developers are not members.
+pub const DAEMON_GROUP: &str = "_bsvault";
 pub const SYSTEM_HOME: &str = "/var/lib/buttersauce-vault";
 pub const SYSTEM_RUNTIME: &str = "/run/buttersauce-vault";
 pub const SYSTEM_ETC: &str = "/etc/buttersauce-vault";
@@ -65,17 +67,24 @@ pub fn daemon_sock_path() -> Result<PathBuf> {
 }
 
 pub fn etc_dir() -> PathBuf {
-    if let Ok(override_dir) = std::env::var("BSV_ETC_DIR") {
-        if !override_dir.is_empty() {
-            return PathBuf::from(override_dir);
+    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    resolve_etc_dir(
+        var("BSV_ETC_DIR").as_deref(),
+        var("BSV_HOME").as_deref(),
+        var("BSV_SYSTEM").as_deref() == Some("1"),
+    )
+}
+
+/// The packaged unit sets both `BSV_SYSTEM=1` and `BSV_HOME`; its config must
+/// still come from the root-owned directory that `bsv enroll` writes.
+fn resolve_etc_dir(etc: Option<&str>, home: Option<&str>, system: bool) -> PathBuf {
+    match (etc, home) {
+        (Some(etc), _) => PathBuf::from(etc),
+        (None, Some(home)) if !system && Path::new(home) != Path::new(SYSTEM_HOME) => {
+            PathBuf::from(home).join("etc")
         }
+        _ => PathBuf::from(SYSTEM_ETC),
     }
-    if let Ok(home) = std::env::var("BSV_HOME") {
-        if !home.is_empty() {
-            return PathBuf::from(home).join("etc");
-        }
-    }
-    PathBuf::from(SYSTEM_ETC)
 }
 
 pub fn org_pubkey_path() -> PathBuf {
@@ -187,19 +196,12 @@ pub fn lookup_gid(name: &str) -> Option<u32> {
     }
 }
 
-pub fn chown_root_system_group(path: &Path) -> Result<()> {
-    let Some(gid) = lookup_gid(SYSTEM_GROUP) else {
-        return Ok(());
-    };
-    let cpath = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| BsvError::msg("path contains a NUL byte"))?;
-    let rc = unsafe { libc::chown(cpath.as_ptr(), 0, gid) };
-    if rc != 0 {
-        return Err(BsvError::msg(format!(
-            "chown root:{SYSTEM_GROUP} failed for {}",
-            path.display()
-        )));
-    }
+/// Make an open file owned by root and readable only through the daemon group.
+pub fn restrict_to_daemon(file: &fs::File) -> Result<()> {
+    let gid = lookup_gid(DAEMON_GROUP)
+        .ok_or_else(|| BsvError::msg(format!("group {DAEMON_GROUP} does not exist")))?;
+    std::os::unix::fs::fchown(file, Some(0), Some(gid))?;
+    file.set_permissions(fs::Permissions::from_mode(0o640))?;
     Ok(())
 }
 
@@ -247,5 +249,27 @@ pub fn uid_in_named_group(uid: u32, group: &str) -> bool {
         if ngroups <= 0 {
             return false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packaged_daemon_reads_system_etc() {
+        let system = PathBuf::from(SYSTEM_ETC);
+        assert_eq!(resolve_etc_dir(None, Some(SYSTEM_HOME), true), system);
+        assert_eq!(resolve_etc_dir(None, Some("/srv/vault"), true), system);
+        assert_eq!(resolve_etc_dir(None, Some(SYSTEM_HOME), false), system);
+        assert_eq!(resolve_etc_dir(None, None, false), system);
+        assert_eq!(
+            resolve_etc_dir(None, Some("/tmp/v"), false),
+            PathBuf::from("/tmp/v/etc")
+        );
+        assert_eq!(
+            resolve_etc_dir(Some("/tmp/e"), Some("/tmp/v"), false),
+            PathBuf::from("/tmp/e")
+        );
     }
 }

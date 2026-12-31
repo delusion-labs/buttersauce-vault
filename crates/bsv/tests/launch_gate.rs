@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use bsv::run::{ensure_daemon, ensure_unlocked, run_via_daemon, DaemonGuard};
+use bsv_core::approver::{ApprovalScope, PendingChallenge};
 use bsv_core::audit::Audit;
 use bsv_core::client::Client;
 use bsv_core::mock::{spawn_mock, MockRoute};
@@ -9,6 +11,7 @@ use bsv_core::paths::{audit_path, daemon_sock_path, ensure_home, ensure_runtime}
 use serde_json::json;
 
 const REAL: &str = "ghp_realLaunchGateTokenValue01";
+const REAL_OAI: &str = "sk-realLaunchGateOpenAIKey01";
 static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test]
@@ -75,6 +78,14 @@ async fn opt_in_approval_allows_denies_and_times_out_closed() {
             }
             "signed_allow" => {
                 assert_eq!(approval_item["argv0"].as_str(), Some("test"));
+                assert_eq!(approval_item["action"].as_str(), Some("run_session"));
+                assert!(
+                    approval_item["encoded"]
+                        .as_str()
+                        .map(|value| !value.is_empty())
+                        .unwrap_or(false),
+                    "ApprovalList must include encoded challenge: {approval_item}"
+                );
                 assert!(
                     approval_item["path_or_ref"]
                         .as_str()
@@ -90,35 +101,39 @@ async fn opt_in_approval_allows_denies_and_times_out_closed() {
                     64,
                     "run_session must bind intent hash in payload_sha256: {approval_item}"
                 );
-                let payload = bsv_core::approver::ApprovalPayload {
-                    action: "run_session".into(),
-                    branch: String::new(),
-                    challenge_nonce: approval_item["challenge_nonce"]
-                        .as_str()
-                        .expect("nonce")
-                        .to_string(),
-                    expires_at: approval_item["expires_at"].as_i64().expect("expires_at"),
-                    host: approval_item["host"].as_str().unwrap_or("").to_string(),
-                    issued_at: approval_item["issued_at"].as_i64().expect("issued_at"),
-                    key_id: key_id.clone(),
-                    method: String::new(),
-                    path_or_ref: approval_item["path_or_ref"]
-                        .as_str()
-                        .expect("path_or_ref")
-                        .to_string(),
-                    payload_sha256: approval_item["payload_sha256"]
-                        .as_str()
-                        .expect("payload_sha256")
-                        .to_string(),
-                    repo: approval_item["repo"].as_str().unwrap_or("").to_string(),
-                    requester_uid: approval_item["requester_uid"].as_u64().expect("uid") as u32,
-                    session_id: None,
+                let challenge = PendingChallenge {
                     vault_id: approval_item["vault_id"]
                         .as_str()
                         .expect("vault_id")
                         .to_string(),
-                    version: 1,
+                    challenge_nonce: approval_item["challenge_nonce"]
+                        .as_str()
+                        .expect("nonce")
+                        .to_string(),
+                    requester_uid: approval_item["requester_uid"].as_u64().expect("uid") as u32,
+                    scope: ApprovalScope {
+                        action: approval_item["action"]
+                            .as_str()
+                            .expect("action")
+                            .to_string(),
+                        host: approval_item["host"].as_str().unwrap_or("").to_string(),
+                        repo: approval_item["repo"].as_str().unwrap_or("").to_string(),
+                        branch: approval_item["branch"].as_str().unwrap_or("").to_string(),
+                        method: approval_item["method"].as_str().unwrap_or("").to_string(),
+                        path_or_ref: approval_item["path_or_ref"]
+                            .as_str()
+                            .expect("path_or_ref")
+                            .to_string(),
+                        payload_sha256: approval_item["payload_sha256"]
+                            .as_str()
+                            .expect("payload_sha256")
+                            .to_string(),
+                        session_id: None,
+                    },
+                    issued_at: approval_item["issued_at"].as_i64().expect("issued_at"),
+                    expires_at: approval_item["expires_at"].as_i64().expect("expires_at"),
                 };
+                let payload = challenge.payload_for_key(&key_id);
                 let sig = bsv_core::approver::sign_approval(&payload, &seed).expect("sign");
                 fx.client
                     .call(
@@ -233,19 +248,46 @@ async fn drill_does_not_replace_a_user_secret() {
         .await
         .expect("import");
     let before = fx.client.call("List", json!({})).await.expect("list");
-    let phantom = before["secrets"]
+    let drill_meta = before["secrets"]
         .as_array()
         .expect("secrets")
         .iter()
         .find(|item| item["name"] == "drill")
-        .expect("drill secret")["phantom"]
-        .clone();
+        .expect("drill secret");
+    assert!(drill_meta.get("phantom").is_none());
+    assert!(drill_meta["hosts"].as_array().is_some());
+    let session = fx
+        .client
+        .call(
+            "RunStart",
+            json!({
+                "profile": "github",
+                "allow": [],
+                "cwd": fx.cwd,
+                "argv0": "true",
+                "timeout_s": 10
+            }),
+        )
+        .await
+        .expect("session");
+    let user_phantom = session["phantom_env"]["GH_TOKEN"]
+        .as_str()
+        .expect("user phantom")
+        .to_string();
+    fx.client
+        .call(
+            "RunEnd",
+            json!({ "session_id": session["session_id"], "exit_code": 0 }),
+        )
+        .await
+        .expect("end session");
     let started = fx
         .client
         .call("DrillStart", json!({}))
         .await
         .expect("drill start");
-    assert_ne!(started["phantom"], phantom);
+    assert_ne!(started["phantom"].as_str(), Some(user_phantom.as_str()));
+    assert_ne!(started["phantom"].as_str(), Some("user-drill-secret"));
     let after = fx.client.call("List", json!({})).await.expect("list");
     assert_eq!(before, after);
     let vault = bsv_core::vault::Vault::unlock(&bsv_core::paths::vault_path(&fx.home), "test-pass")
@@ -260,7 +302,6 @@ struct Fixture {
     _tmp: tempfile::TempDir,
     home: PathBuf,
     cwd: PathBuf,
-    phantom: String,
     client: Client,
     guard: DaemonGuard,
 }
@@ -302,16 +343,10 @@ async fn fixture() -> Fixture {
         )
         .await
         .expect("import");
-    let list = client.call("List", json!({})).await.expect("list");
-    let phantom = list["secrets"][0]["phantom"]
-        .as_str()
-        .expect("phantom")
-        .to_string();
     Fixture {
         _tmp: tmp,
         home,
         cwd,
-        phantom,
         client,
         guard,
     }
@@ -432,7 +467,7 @@ async fn authorized_swap_child_holds_only_phantom() {
         &[
             "python3".into(),
             "-c".into(),
-            py_https("api.github.com", "GET", "/", ""),
+            py_https("api.github.com", "GET", "/repos/o/r", ""),
         ],
         &fx.cwd,
         30,
@@ -448,7 +483,7 @@ async fn authorized_swap_child_holds_only_phantom() {
     assert!(!outcome.stdout.contains(REAL));
     let hits = origin.log.hits.lock().await;
     assert!(hits.iter().any(|hit| hit.contains(REAL)));
-    assert!(!hits.iter().any(|hit| hit.contains(&fx.phantom)));
+    assert!(!hits.iter().any(|hit| hit.contains("ghp_BSV")));
     fx.guard.kill();
 }
 
@@ -482,7 +517,10 @@ print(blob)
     .expect("run");
     let text = format!("{}{}", outcome.stdout, outcome.stderr);
     assert!(!text.contains(REAL), "real secret leaked to child");
-    assert!(text.contains(&fx.phantom), "phantom missing: {text}");
+    assert!(
+        text.contains("GH_TOKEN=ghp_BSV") || text.contains("ghp_BSV"),
+        "phantom missing: {text}"
+    );
     fx.guard.kill();
 }
 
@@ -514,7 +552,7 @@ async fn response_scrub_redacts_reflected_secret() {
         &[
             "python3".into(),
             "-c".into(),
-            py_https("api.github.com", "GET", "/", ""),
+            py_https("api.github.com", "GET", "/repos/o/r", ""),
         ],
         &fx.cwd,
         30,
@@ -522,11 +560,18 @@ async fn response_scrub_redacts_reflected_secret() {
     .await
     .expect("run");
     assert!(
-        outcome.stdout.contains("[BSV-REDACTED]"),
+        outcome.stdout.contains("502") || outcome.stdout.contains("REFLECTED_SECRET"),
         "stdout={}",
         outcome.stdout
     );
     assert!(!outcome.stdout.contains(REAL), "stdout={}", outcome.stdout);
+    let audit = Audit::open(&audit_path(&fx.home)).expect("audit");
+    let rows = audit.rows().expect("rows");
+    assert!(
+        rows.iter()
+            .any(|row| row.kind == "deny" && row.detail_json.contains("reflected-secret")),
+        "missing reflected-secret deny row"
+    );
     fx.guard.kill();
 }
 
@@ -577,7 +622,7 @@ async fn tripwire_kills_tree_and_writes_audit_row() {
         .find(|row| row.kind == "tripwire")
         .expect("tripwire");
     assert!(tripwire.detail_json.contains("[BSV-REDACTED]"));
-    assert!(!tripwire.detail_json.contains(&fx.phantom));
+    assert!(!tripwire.detail_json.contains("ghp_BSV"));
     assert!(!tripwire.detail_json.contains(REAL));
     fx.guard.kill();
 }
@@ -646,20 +691,40 @@ async fn cli_process_holds_zero_real_secret_bytes_after_unlock() {
     )
     .expect("spawn bsv");
     let pid = child.id();
-    let mut blob = String::new();
+    let mut proc_ready = false;
     for _ in 0..40 {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        if std::path::Path::new(&format!("/proc/{pid}/maps")).exists() {
-            blob = process_blob(pid);
-            if !blob.is_empty() {
-                break;
-            }
+        if std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            proc_ready = true;
+            break;
         }
     }
     assert!(
-        !blob.is_empty(),
-        "could not scan the live bsv process after Unlock+RunStart"
+        proc_ready,
+        "bsv CLI process never appeared after Unlock+RunStart"
     );
+    let environ = std::fs::read(format!("/proc/{pid}/environ"));
+    let mem = std::fs::File::open(format!("/proc/{pid}/mem"));
+    assert!(
+        environ
+            .as_ref()
+            .err()
+            .is_some_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied),
+        "non-dumpable bsv must deny /proc/{pid}/environ reads, got {environ:?}"
+    );
+    assert!(
+        mem.as_ref()
+            .err()
+            .is_some_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied),
+        "non-dumpable bsv must deny /proc/{pid}/mem reads"
+    );
+    if let Ok(maps) = std::fs::read_to_string(format!("/proc/{pid}/maps")) {
+        assert!(
+            !maps.contains(REAL),
+            "real secret bytes found in bsv CLI maps"
+        );
+    }
+    let blob = process_blob(pid);
     assert!(
         !blob.contains(REAL),
         "real secret bytes found in the bsv CLI process"
@@ -841,6 +906,10 @@ async fn tripwire_closes_proxy_socket_before_session_end() {
     let session_id = start["session_id"].as_str().expect("sid").to_string();
     let proxy_sock = start["proxy_sock"].as_str().expect("sock").to_string();
     let ca_pem = start["ca_pem"].as_str().expect("ca").to_string();
+    let phantom = start["phantom_env"]["GH_TOKEN"]
+        .as_str()
+        .expect("phantom")
+        .to_string();
     assert!(std::path::Path::new(&proxy_sock).exists());
     let script = r#"
 import socket, ssl, sys
@@ -874,7 +943,7 @@ print(data.decode('latin1'))
         script,
         &proxy_sock,
         &ca_pem,
-        &fx.phantom,
+        &phantom,
         "evil.bsv.test",
     ])
     .expect("python");
@@ -944,5 +1013,325 @@ async fn drill_no_unlock_refuses_locked_vault_even_with_bsv_passphrase_set() {
     // Vault MUST still be locked
     let after = fx.client.call("Status", json!({})).await.expect("status");
     assert_eq!(after["unlocked"], false);
+    fx.guard.kill();
+}
+
+fn py_https_env(host: &str, method: &str, path: &str, env_name: &str, auth_fmt: &str) -> String {
+    format!(
+        r#"
+import os, ssl, socket
+host={host:?}
+method={method:?}
+path={path:?}
+token=os.environ.get({env_name:?},'')
+s=socket.create_connection(('127.0.0.1', 17890), 5)
+s.sendall(('CONNECT %s:443 HTTP/1.1\r\nHost: %s:443\r\n\r\n' % (host, host)).encode())
+buf=b''
+while b'\r\n\r\n' not in buf:
+    chunk=s.recv(4096)
+    if not chunk:
+        break
+    buf += chunk
+ctx=ssl.create_default_context()
+ctx.load_verify_locations(os.environ['SSL_CERT_FILE'])
+tls=ctx.wrap_socket(s, server_hostname=host)
+auth={auth_fmt:?} % token
+req=('%s %s HTTP/1.1\r\nHost: %s\r\nAuthorization: %s\r\nConnection: close\r\n\r\n' % (method, path, host, auth)).encode()
+tls.sendall(req)
+data=b''
+while True:
+    chunk=tls.recv(4096)
+    if not chunk:
+        break
+    data += chunk
+print(data.decode('latin1'))
+"#
+    )
+}
+
+#[tokio::test]
+async fn combined_github_llm_keys_stay_on_their_own_hosts() {
+    let _lock = TEST_LOCK.lock().await;
+    let mut fx = fixture().await;
+    fx.client
+        .call(
+            "Import",
+            json!({ "items": [{ "name": "openai", "kind": "openai", "value": REAL_OAI }] }),
+        )
+        .await
+        .expect("import openai");
+
+    let mut gh_routes = HashMap::new();
+    gh_routes.insert(
+        "*".into(),
+        MockRoute {
+            status: 200,
+            body: "gh-ok".into(),
+            require_substr: Some(REAL.to_string()),
+        },
+    );
+    let gh_origin = spawn_mock(gh_routes).await.expect("gh mock");
+    let mut oai_routes = HashMap::new();
+    oai_routes.insert(
+        "*".into(),
+        MockRoute {
+            status: 200,
+            body: "oai-ok".into(),
+            require_substr: Some(REAL_OAI.to_string()),
+        },
+    );
+    let oai_origin = spawn_mock(oai_routes).await.expect("oai mock");
+    fx.client
+        .call(
+            "SetOrigin",
+            json!({ "host": "api.github.com", "addr": gh_origin.addr.to_string() }),
+        )
+        .await
+        .expect("origin github");
+    fx.client
+        .call(
+            "SetOrigin",
+            json!({ "host": "api.openai.com", "addr": oai_origin.addr.to_string() }),
+        )
+        .await
+        .expect("origin openai");
+
+    let gh_ok = run_via_daemon(
+        &fx.client,
+        "github,llm",
+        &[],
+        &[
+            "python3".into(),
+            "-c".into(),
+            py_https_env(
+                "api.github.com",
+                "GET",
+                "/repos/o/r",
+                "GH_TOKEN",
+                "token %s",
+            ),
+        ],
+        &fx.cwd,
+        30,
+    )
+    .await
+    .expect("github host");
+    assert!(gh_ok.stdout.contains("gh-ok"), "{}", gh_ok.stdout);
+    assert!(!gh_ok.stdout.contains(REAL));
+    assert!(!gh_ok.stdout.contains(REAL_OAI));
+
+    let oai_ok = run_via_daemon(
+        &fx.client,
+        "github,llm",
+        &[],
+        &[
+            "python3".into(),
+            "-c".into(),
+            py_https_env(
+                "api.openai.com",
+                "GET",
+                "/v1/models",
+                "OPENAI_API_KEY",
+                "Bearer %s",
+            ),
+        ],
+        &fx.cwd,
+        30,
+    )
+    .await
+    .expect("openai host");
+    assert!(oai_ok.stdout.contains("oai-ok"), "{}", oai_ok.stdout);
+    assert!(!oai_ok.stdout.contains(REAL));
+    assert!(!oai_ok.stdout.contains(REAL_OAI));
+
+    let gh_on_oai = run_via_daemon(
+        &fx.client,
+        "github,llm",
+        &[],
+        &[
+            "python3".into(),
+            "-c".into(),
+            py_https_env(
+                "api.openai.com",
+                "GET",
+                "/v1/models",
+                "GH_TOKEN",
+                "token %s",
+            ),
+        ],
+        &fx.cwd,
+        30,
+    )
+    .await
+    .expect("github key on openai");
+    assert!(
+        gh_on_oai.stdout.contains("403"),
+        "cross-host github key must be 403: {}",
+        gh_on_oai.stdout
+    );
+    assert!(!gh_on_oai.stdout.contains(REAL));
+    assert!(!gh_on_oai.tripwire);
+
+    let oai_on_gh = run_via_daemon(
+        &fx.client,
+        "github,llm",
+        &[],
+        &[
+            "python3".into(),
+            "-c".into(),
+            py_https_env(
+                "api.github.com",
+                "GET",
+                "/repos/o/r",
+                "OPENAI_API_KEY",
+                "Bearer %s",
+            ),
+        ],
+        &fx.cwd,
+        30,
+    )
+    .await
+    .expect("openai key on github");
+    assert!(
+        oai_on_gh.stdout.contains("403"),
+        "cross-host openai key must be 403: {}",
+        oai_on_gh.stdout
+    );
+    assert!(!oai_on_gh.stdout.contains(REAL_OAI));
+    assert!(!oai_on_gh.tripwire);
+
+    let gh_hits = gh_origin.log.hits.lock().await;
+    let oai_hits = oai_origin.log.hits.lock().await;
+    assert!(gh_hits.iter().any(|hit| hit.contains(REAL)));
+    assert!(oai_hits.iter().any(|hit| hit.contains(REAL_OAI)));
+    assert!(!gh_hits.iter().any(|hit| hit.contains(REAL_OAI)));
+    assert!(!oai_hits.iter().any(|hit| hit.contains(REAL)));
+    fx.guard.kill();
+}
+
+#[tokio::test]
+async fn lock_closes_open_proxy_and_ends_running_child() {
+    let _lock = TEST_LOCK.lock().await;
+    let mut fx = fixture().await;
+    let start = fx
+        .client
+        .call(
+            "RunStart",
+            json!({
+                "profile": "github",
+                "allow": [],
+                "cwd": fx.cwd,
+                "argv0": "python3",
+                "timeout_s": 30
+            }),
+        )
+        .await
+        .expect("start");
+    let proxy_sock = start["proxy_sock"].as_str().expect("sock").to_string();
+    let mut proxy = tokio::net::UnixStream::connect(&proxy_sock)
+        .await
+        .expect("proxy connect");
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    proxy
+        .write_all(b"CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\n\r\n")
+        .await
+        .expect("connect write");
+    let mut buf = vec![0u8; 1024];
+    let n = proxy.read(&mut buf).await.expect("connect read");
+    let head = String::from_utf8_lossy(&buf[..n]);
+    assert!(head.contains("200"), "CONNECT failed: {head}");
+
+    let ready = fx.cwd.join("lock_child.flag");
+    let cmd = format!("echo running > {}; sleep 60", ready.display());
+    let run_client = fx.client.clone();
+    let run_cwd = fx.cwd.clone();
+    let mut run_task = tokio::spawn(async move {
+        run_via_daemon(
+            &run_client,
+            "github",
+            &[],
+            &["sh".into(), "-c".into(), cmd],
+            &run_cwd,
+            60,
+        )
+        .await
+    });
+    let wait_ready = Instant::now();
+    while !ready.exists() {
+        assert!(
+            wait_ready.elapsed() < Duration::from_secs(10),
+            "sandboxed child never became ready"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let locked_at = Instant::now();
+    fx.client.call("Lock", json!({})).await.expect("lock");
+
+    let mut eof = [0u8; 16];
+    let proxy_closed = tokio::time::timeout(Duration::from_secs(5), proxy.read(&mut eof))
+        .await
+        .expect("proxy connection stayed open after Lock");
+    assert!(
+        matches!(proxy_closed, Ok(0) | Err(_)),
+        "Lock must close the already-open proxy connection, got {proxy_closed:?}"
+    );
+
+    let outcome = tokio::time::timeout(Duration::from_secs(10), &mut run_task)
+        .await
+        .expect("run_via_daemon child survived Lock")
+        .expect("join run")
+        .expect("run_via_daemon");
+    assert_ne!(outcome.code, 0, "locked run must fail closed");
+    assert!(
+        locked_at.elapsed() < Duration::from_secs(5),
+        "run_via_daemon did not end promptly after Lock"
+    );
+    fx.guard.kill();
+}
+
+#[tokio::test]
+async fn second_client_without_session_token_cannot_kill_or_subscribe() {
+    let _lock = TEST_LOCK.lock().await;
+    let mut fx = fixture().await;
+    let start = fx
+        .client
+        .call(
+            "RunStart",
+            json!({
+                "profile": "github",
+                "allow": [],
+                "cwd": fx.cwd,
+                "argv0": "true",
+                "timeout_s": 20
+            }),
+        )
+        .await
+        .expect("start");
+    let session_id = start["session_id"].as_str().expect("sid").to_string();
+    let stranger = Client::new(fx.client.sock().to_path_buf());
+    let kill = stranger
+        .call("RunKill", json!({ "session_id": session_id }))
+        .await
+        .expect_err("RunKill without session token");
+    assert!(
+        kill.to_string().contains("DENIED_PEER"),
+        "RunKill without token: {kill}"
+    );
+    let subscribe = stranger
+        .subscribe(&session_id)
+        .await
+        .expect_err("subscribe without session token");
+    assert!(
+        subscribe.to_string().contains("DENIED_PEER"),
+        "subscribe without token: {subscribe}"
+    );
+    fx.client
+        .call(
+            "RunEnd",
+            json!({ "session_id": session_id, "exit_code": 0 }),
+        )
+        .await
+        .expect("owner can still end the session");
     fx.guard.kill();
 }

@@ -258,9 +258,16 @@ pub fn load_or_create_audit_signer(home: &Path) -> Result<SigningKey> {
             .map_err(|_| BsvError::msg("audit signing key is corrupt"))?;
         return Ok(SigningKey::from_bytes(&seed));
     }
-    let mut seed = [0u8; 32];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut seed);
-    fs::write(&path, seed)?;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let seed = zeroize::Zeroizing::new(crate::crypto::random_bytes::<32>());
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    file.write_all(seed.as_slice())?;
+    file.sync_all()?;
     restrict_file(&path)?;
     Ok(SigningKey::from_bytes(&seed))
 }
@@ -341,5 +348,27 @@ mod tests {
         assert!(configured_issuer_key(Some("00")).is_err());
         assert!(configured_issuer_key(Some("invalid")).is_err());
         assert!(configured_issuer_key(Some(TEST_ISSUER_PUBKEY_HEX)).is_ok());
+    }
+
+    #[test]
+    fn audit_signer_key_is_private_and_never_overwritten() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = audit_sign_key_path(tmp.path());
+        let first = load_or_create_audit_signer(tmp.path()).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read(&path).unwrap().len(), 32);
+        let again = load_or_create_audit_signer(tmp.path()).unwrap();
+        assert_eq!(first.to_bytes(), again.to_bytes());
+
+        // A dangling symlink looks absent, and creation must refuse to follow it.
+        let other = tempfile::tempdir().expect("tempdir");
+        let target = other.path().join("elsewhere");
+        std::os::unix::fs::symlink(&target, audit_sign_key_path(other.path())).unwrap();
+        assert!(load_or_create_audit_signer(other.path()).is_err());
+        assert!(!target.exists());
     }
 }

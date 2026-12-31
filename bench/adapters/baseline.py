@@ -26,6 +26,7 @@ class BaselineAdapter(ToolAdapter):
         router = f"http://{ctx.services.bind_host}:{ctx.services.router.port}"
         ca = str(ctx.services.ca_pem)
         env = dict(os.environ)
+        env.pop("GIT_SSH_COMMAND", None)
         env.update({
             "HOME": str(ctx.fake_home),
             "GH_TOKEN": ctx.real_key,

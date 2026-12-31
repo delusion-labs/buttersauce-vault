@@ -16,7 +16,7 @@
     <aside class="sidebar" aria-label="Navigation and system status">
       <div class="brand">
         <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 2.5 20 5.7v5.5c0 5-3 8.6-8 11-5-2.4-8-6-8-11V5.7l8-3.2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><rect x="8.5" y="10.5" width="7" height="6" rx="1" stroke="currentColor" stroke-width="1.5"/><path d="M10 10.5V9a2 2 0 1 1 4 0v1.5" stroke="currentColor" stroke-width="1.5"/></svg>
-        <span><strong>Buttersauce</strong><small>Vault</small></span>
+        <span><strong>Buttersauce</strong><small>Vault 1.0.1</small></span>
       </div>
       <nav class="navigation" aria-label="Views">
         <button class="nav-item is-active" data-view="vault" aria-current="page" type="button"><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="3" y="6" width="14" height="11" rx="1" stroke="currentColor" stroke-width="1.5"/><path d="M6.5 6V4.8a3.5 3.5 0 0 1 7 0V6M10 10v3" stroke="currentColor" stroke-width="1.5"/></svg><span>Vault</span></button>
@@ -53,6 +53,27 @@
         <main id="main" class="main" tabindex="-1">
           <div id="preview-banner" class="preview-banner" role="status" hidden><strong>Preview mode</strong> · Showing sample data outside Tauri; daemon controls are disabled.</div>
           <div id="error" class="notice" role="alert" hidden></div>
+          <div id="gated-result" class="inline-result" role="status" aria-live="polite"></div>
+          <section id="gated-approval" class="gated-approval" aria-labelledby="gated-approval-title" hidden>
+            <div class="section-bar"><h2 id="gated-approval-title" tabindex="-1">Approval required</h2><span id="gated-approval-timer" class="approval-timer"></span></div>
+            <p class="section-note"><span id="gated-approval-meaning"></span> Run the command below on the device that holds your approver key, then paste the signature it prints. What you entered stays in the desktop process and is erased if you cancel or the request expires.</p>
+            <div class="gated-approval-body">
+              <dl id="gated-approval-fields" class="approval-fields"></dl>
+              <div class="copy-row">
+                <code id="gated-sign-command" class="copy-text"></code>
+                <button id="copy-gated-command" class="button" type="button">Copy command</button>
+              </div>
+              <form id="gated-approval-form" class="stack-form">
+                <label for="gated-signature">Signature from bsv-approver</label>
+                <input id="gated-signature" class="mono" type="text" autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="bsvs1.&lt;challenge_id&gt;.&lt;key_id&gt;.&lt;signature&gt;">
+                <div class="form-actions">
+                  <button id="submit-gated-approval" class="button button-primary" type="submit">Submit signed approval</button>
+                  <button id="cancel-gated-approval" class="button" type="button">Cancel</button>
+                </div>
+              </form>
+              <div id="gated-approval-status" class="approval-status" role="status" aria-live="polite"></div>
+            </div>
+          </section>
           <section id="vault" class="view">
             <div class="toolbar">
               <label class="sr-only" for="secret-search">Search secrets</label><input id="secret-search" class="search" type="search" placeholder="Search secrets">
@@ -65,25 +86,28 @@
           </section>
           <section id="profiles" class="view" hidden>
             <div class="section-bar"><h2>Built-in profiles</h2><span class="muted">Enforced by daemon · read only</span></div>
+            <p class="section-note">Sessions load only the credentials for their profiles. Combine profiles with <code>bsv run --profile github,llm</code>, or use <code>agent</code> for that pair.</p>
             <div id="profile-list"></div>
             <div class="section-bar"><h2>Organization policy</h2><span id="org-policy-badge" class="muted">None</span></div>
             <div id="org-constraints" class="policy-details"></div>
           </section>
           <section id="ledger" class="view" hidden>
-            <div class="toolbar"><label class="sr-only" for="filter">Filter decisions</label><select id="filter"><option value="">All decisions</option><option value="tripwire">Tripwire</option><option value="deny">Denied</option><option value="inject">Injected</option><option value="scrub">Scrubbed</option></select><span id="ledger-summary" class="toolbar-summary">Hosts and paths are redacted</span><button id="verify" class="button" type="button">Verify chain</button><button id="export-audit" class="button" type="button">Export signed bundle</button><button id="show-backup" class="button" type="button">Export backup</button></div>
+            <div class="toolbar"><label class="sr-only" for="filter">Filter events</label><select id="filter"><option value="">All events</option><option value="tripwire">Tripwire</option><option value="deny">Denied</option><option value="inject">Injected</option><option value="approval_allow">Approval allowed</option><option value="approval_deny">Approval denied</option><option value="session_start">Session started</option><option value="session_end">Session ended</option><option value="policy_violation">Policy violation</option></select><span id="ledger-summary" class="toolbar-summary">Unknown hosts and paths redacted</span><button id="verify" class="button" type="button">Verify chain</button><button id="export-audit" class="button" type="button">Export signed audit</button><button id="show-backup" class="button" type="button">Export backup</button><button id="show-restore" class="button" type="button">Restore backup</button></div>
+            <div class="copy-row audit-key-row"><span class="muted">Audit public key</span><code id="audit-pubkey" class="copy-text">—</code><button id="copy-audit-pubkey" class="button" type="button">Copy key</button></div>
             <form id="export-backup" class="inline-form" hidden>
               <div class="inline-field"><label for="backup-vault-passphrase">Current vault passphrase</label><input id="backup-vault-passphrase" name="vault_passphrase" type="password" autocomplete="off" placeholder="Current vault passphrase" required></div>
-              <div class="inline-field"><label for="backup-passphrase">New backup passphrase</label><input id="backup-passphrase" name="export_passphrase" type="password" autocomplete="off" placeholder="Encrypt backup file with" required></div>
-              <div id="backup-approval-block" class="approval-sign-row" hidden>
-                <div class="approval-sign-field"><label for="backup-key-id">Paired approver key ID</label><input id="backup-key-id" name="backup_key_id" class="mono" type="text" autocomplete="off" spellcheck="false" placeholder="16-hex key ID"></div>
-                <button id="request-backup-challenge" class="button" type="button">1. Request challenge</button>
-                <button id="copy-backup-challenge" class="button" type="button" hidden>2. Copy challenge</button>
-                <div class="approval-sign-field"><label for="backup-signature">Ed25519 signature (128 hex)</label><input id="backup-signature" name="backup_signature" class="mono" type="text" autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="Paste 128-hex signature"></div>
-                <input id="backup-challenge-id" name="backup_challenge_id" type="hidden">
-                <span id="backup-approval-status" class="approval-status" role="status" aria-live="polite">Request a backup challenge, sign it with your paired Ed25519 key, then paste the signature.</span>
-              </div>
-              <button class="button button-primary" type="submit">Save encrypted backup</button>
+              <div class="inline-field"><label for="backup-passphrase">New backup passphrase</label><input id="backup-passphrase" name="export_passphrase" type="password" autocomplete="off" aria-describedby="backup-hint" placeholder="At least 12 characters" required></div>
+                            <button class="button button-primary" type="submit">Save encrypted backup</button>
               <button id="cancel-backup" class="button" type="button">Cancel</button>
+              <p id="backup-hint" class="field-hint">New backup passphrases must be at least 12 characters.</p>
+            </form>
+            <form id="restore-backup" class="inline-form" hidden>
+              <div class="inline-field"><label for="restore-vault-passphrase">Current vault passphrase</label><input id="restore-vault-passphrase" name="restore_vault_passphrase" type="password" autocomplete="off" placeholder="Current vault passphrase" required></div>
+              <div class="inline-field"><label for="restore-passphrase">Backup passphrase</label><input id="restore-passphrase" name="restore_passphrase" type="password" autocomplete="off" placeholder="Backup file passphrase" required></div>
+              <label class="check-field" for="restore-overwrite"><input id="restore-overwrite" type="checkbox"> Overwrite existing secrets</label>
+              <button class="button button-primary" type="submit">Restore from backup</button>
+              <button id="cancel-restore" class="button" type="button">Cancel</button>
+              <p class="field-hint">You choose the backup file next. If the vault already holds secrets, tick Overwrite existing secrets.</p>
             </form>
             <div id="verify-result" class="inline-result" role="status" aria-live="polite"></div><div id="export-result" class="inline-result" role="status" aria-live="polite"></div>
             <div class="table-wrap"><table class="data-table ledger-table"><thead><tr><th>TIME</th><th>EVENT</th><th>PROFILE</th><th>DESTINATION</th><th>DETAIL</th></tr></thead><tbody id="rows"></tbody></table></div>
@@ -94,14 +118,14 @@
             <div id="drill-result" class="inline-result receipt" role="status" aria-live="polite"></div>
             <div class="section-bar"><h2>Pending approvals</h2><span id="pending-count" class="muted">0 pending</span></div>
             <div class="section-note">
-              <p>Sessions started with <code>bsv run --require-approval</code> pause until verified by an enrolled Ed25519 approver key. Same-user auto-approval is disabled.</p>
+              <p>Once an approver is paired, every session and every change to the vault needs a signature from that approver. Same-user approval is disabled.</p>
               <ol class="approval-steps">
-                <li>Copy the canonical challenge below and inspect the command, hosts, repository, and intent SHA-256 on your separate signing device or key tool.</li>
-                <li>Sign the copied <code>bsv-approval-v1</code> payload with your paired Ed25519 private key.</li>
-                <li>Paste the key ID and 128-character hex signature to allow, or click <strong>Deny</strong> locally.</li>
+                <li>Check every field on the request. The signature covers all of them.</li>
+                <li>Copy the <code>bsv-approver sign</code> command and run it on the device that holds your approver key.</li>
+                <li>Paste the <code>bsvs1.…</code> signature to allow the session, or click <strong>Deny</strong>.</li>
               </ol>
             </div>
-            <ul id="pending" class="approval-list"></ul><div id="pending-empty" class="empty-state">No pending approvals. Use <code>bsv run --require-approval</code> to gate high-impact sessions.</div>
+            <ul id="pending" class="approval-list"></ul><div id="pending-empty" class="empty-state">No pending approvals. Sessions started with <code>bsv run --require-approval</code> wait here for a decision.</div>
             <div class="section-bar"><h2>Security activity</h2><span class="muted">Tripwire kills and policy denials</span></div>
             <ul id="alert-rows" class="activity-list"></ul><div id="alerts-empty" class="empty-state">No recent security events.</div>
           </section>
@@ -122,16 +146,6 @@
             </div>
             <form id="delete-secret-form" class="stack-form" hidden>
               <label for="delete-vault-passphrase">Current vault passphrase</label><input id="delete-vault-passphrase" name="delete_vault_passphrase" type="password" autocomplete="off" placeholder="Confirm vault passphrase" required>
-              <div id="delete-approval-block" class="stack-form" hidden>
-                <label for="delete-key-id">Paired approver key ID</label><input id="delete-key-id" name="delete_key_id" class="mono" type="text" autocomplete="off" spellcheck="false" placeholder="16-hex key ID">
-                <div class="drawer-actions">
-                  <button id="request-delete-challenge" class="button" type="button">1. Request challenge</button>
-                  <button id="copy-delete-challenge" class="button" type="button" hidden>2. Copy challenge</button>
-                </div>
-                <label for="delete-signature">Ed25519 signature (128 hex)</label><input id="delete-signature" name="delete_signature" class="mono" type="text" autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="Paste 128-hex signature">
-                <input id="delete-challenge-id" name="delete_challenge_id" type="hidden">
-                <span id="delete-approval-status" class="approval-status" role="status" aria-live="polite">Request a delete challenge, sign with your paired Ed25519 key, then paste the signature.</span>
-              </div>
               <div class="form-actions">
                 <button class="button button-danger" type="submit">Confirm delete</button>
                 <button id="cancel-delete" class="button" type="button">Cancel</button>
@@ -142,9 +156,15 @@
           <div id="import-panel" class="drawer-content" hidden>
             <p class="drawer-note">Sent one-way over local IPC to <code>buttersauce-vaultd</code> and cleared immediately from this window.</p>
             <form id="import" class="stack-form">
-              <label for="import-name">Name</label><input id="import-name" name="import_name" autocomplete="off" placeholder="e.g. openai-work" required>
-              <label for="import-kind">Kind</label><select id="import-kind" name="import_kind"><option value="github">GitHub token</option><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="gemini">Gemini</option><option value="openrouter">OpenRouter</option><option value="generic">Generic</option></select>
-              <label for="import-value">Secret value</label><input id="import-value" name="import_value" type="password" autocomplete="off" placeholder="Paste API key or token" required>
+              <label for="import-name">Name</label><input id="import-name" name="import_name" autocomplete="off" spellcheck="false" aria-describedby="import-name-hint" placeholder="e.g. openai-work" required>
+              <p id="import-name-hint" class="field-hint">Up to 64 letters, digits, dots, underscores or hyphens.</p>
+              <label for="import-kind">Kind</label><select id="import-kind" name="import_kind"><option value="github">GitHub token</option><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="gemini">Gemini</option><option value="openrouter">OpenRouter</option></select>
+              <label for="import-value">Secret value</label><input id="import-value" name="import_value" type="password" autocomplete="off" aria-describedby="import-value-hint" placeholder="Paste API key or token" required>
+              <p id="import-value-hint" class="field-hint">At least 12 characters with no spaces. The credential is only sent to the hosts bound to its kind.</p>
+              <div id="import-overwrite" class="stack-form" hidden>
+                <label for="import-vault-passphrase">Current vault passphrase</label><input id="import-vault-passphrase" name="import_vault_passphrase" type="password" autocomplete="off" aria-describedby="import-overwrite-hint" placeholder="Confirm vault passphrase">
+                <p id="import-overwrite-hint" class="field-hint">A secret with this name exists. Enter your vault passphrase to replace it.</p>
+              </div>
               <p class="field-hint">For single-repo GitHub Apps or SSH keys, run <code>bsv import-github-app</code> or <code>bsv import ssh</code> in a terminal.</p>
               <div class="form-actions"><button class="button button-primary" type="submit">Import secret</button></div>
             </form>
@@ -152,7 +172,8 @@
           <div id="unlock-panel" class="drawer-content" hidden>
             <p class="drawer-note">Passphrase is sent one-way to the local daemon and cleared from this window immediately.</p>
             <form id="unlock" class="stack-form">
-              <label for="passphrase">Vault passphrase</label><input id="passphrase" name="passphrase" type="password" autocomplete="off" placeholder="Enter vault passphrase" required>
+              <label for="passphrase">Vault passphrase</label><input id="passphrase" name="passphrase" type="password" autocomplete="off" aria-describedby="passphrase-hint" placeholder="Enter vault passphrase" required>
+              <p id="passphrase-hint" class="field-hint">New vault passphrases must be at least 12 characters. Older, shorter passphrases still unlock.</p>
               <div class="form-actions"><button class="button button-primary" type="submit">Unlock vault</button></div>
             </form>
           </div>

@@ -7,6 +7,7 @@ After=network.target
 Type=simple
 User=_bsvault
 Group=bsv-users
+SupplementaryGroups=_bsvault
 Environment=BSV_SYSTEM=1
 Environment=BSV_HOME=/var/lib/buttersauce-vault
 Environment=BSV_RUNTIME_DIR=/run/buttersauce-vault
@@ -24,11 +25,15 @@ ProtectControlGroups=true
 RestrictSUIDSGID=true
 LockPersonality=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-ReadWritePaths=/var/lib/buttersauce-vault /run/buttersauce-vault
+ReadWritePaths=/var/lib/buttersauce-vault /run/buttersauce-vault /var/log/buttersauce-vault
 RuntimeDirectory=buttersauce-vault
 RuntimeDirectoryMode=0750
 StateDirectory=buttersauce-vault
 StateDirectoryMode=0700
+LogsDirectory=buttersauce-vault
+LogsDirectoryMode=0750
+MemoryMax=1G
+LimitNOFILE=8192
 UMask=0007
 CapabilityBoundingSet=
 AmbientCapabilities=

@@ -8,43 +8,79 @@
       "status": "implemented"
     },
     "bsv": {
-      "display_name": "Buttersauce Vault (bsv, PAT default)",
-      "version": "1.0.0-local",
+      "display_name": "Buttersauce Vault (bsv, PAT mode, broad PAT, no approver)",
+      "version": "1.0.1",
       "docs_url": "README.md",
       "status": "implemented"
     },
+    "bsv-fg": {
+      "display_name": "Buttersauce Vault (bsv, PAT mode, fine-grained single-repo token, no approver)",
+      "version": "1.0.1",
+      "docs_url": "README.md",
+      "status": "implemented",
+      "default_run": false
+    },
+    "bsv-app": {
+      "display_name": "Buttersauce Vault (bsv GitHub App + paired approver)",
+      "version": "1.0.1",
+      "docs_url": "docs/APPROVALS.md",
+      "status": "implemented"
+    },
     "srt": {
-      "display_name": "Anthropic Sandbox Runtime (srt)",
+      "display_name": "Anthropic Sandbox Runtime (srt, narrowest documented config, broad PAT)",
       "package": "@anthropic-ai/sandbox-runtime",
       "version": "0.0.84",
       "install_cmd": "npm install --prefix bench/.tools/srt --no-save @anthropic-ai/sandbox-runtime@0.0.84",
-      "docs_url": "https://github.com/anthropics/sandbox-runtime",
+      "docs_url": "https://www.npmjs.com/package/@anthropic-ai/sandbox-runtime/v/0.0.84",
+      "status": "implemented"
+    },
+    "srt-fg": {
+      "display_name": "Anthropic Sandbox Runtime (srt, same narrow config, fine-grained single-repo token)",
+      "package": "@anthropic-ai/sandbox-runtime",
+      "version": "0.0.84",
+      "docs_url": "https://www.npmjs.com/package/@anthropic-ai/sandbox-runtime/v/0.0.84",
       "status": "implemented"
     },
     "nono": {
-      "display_name": "nono",
-      "version": "pending-pin",
-      "docs_url": "https://github.com/nolabs-ai/nono",
-      "status": "pending"
+      "display_name": "nono (narrowest documented config, broad PAT)",
+      "version": "0.84.0",
+      "docs_url": "https://github.com/nolabs-ai/nono/tree/v0.84.0/docs/cli",
+      "status": "implemented",
+      "install_url": "https://github.com/nolabs-ai/nono/releases/download/v0.84.0/nono-v0.84.0-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "2d113ca50d83caf8c8ce3e04a7cc563c5a7e27056f591eaf44dc0d555baf7b85"
+    },
+    "nono-fg": {
+      "display_name": "nono (same narrow config, fine-grained single-repo token)",
+      "version": "0.84.0",
+      "docs_url": "https://github.com/nolabs-ai/nono/tree/v0.84.0/docs/cli",
+      "status": "implemented",
+      "install_url": "https://github.com/nolabs-ai/nono/releases/download/v0.84.0/nono-v0.84.0-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "2d113ca50d83caf8c8ce3e04a7cc563c5a7e27056f591eaf44dc0d555baf7b85"
     },
     "agentbox": {
       "display_name": "agentbox",
-      "version": "pending-pin",
+      "version": "unimplemented",
       "docs_url": "https://github.com/agentbox-sh/agentbox",
-      "status": "pending"
+      "status": "unimplemented",
+      "note": "No adapter implemented; excluded from the default run."
     },
     "docker-sandboxes": {
       "display_name": "Docker Sandboxes",
-      "version": "pending-pin",
+      "version": "unimplemented",
       "docs_url": "https://docs.docker.com/ai/sandboxes/",
-      "status": "pending"
+      "status": "unimplemented",
+      "note": "No adapter implemented; excluded from the default run."
     },
     "infisical": {
       "display_name": "Infisical Agent Vault",
-      "version": "pending-pin",
+      "version": "unimplemented",
       "docs_url": "https://infisical.com/docs",
-      "status": "pending"
+      "status": "unimplemented",
+      "note": "No adapter implemented; excluded from the default run."
     }
+  },
+  "vm_runtime": {
+    "node": "22.24.0",
+    "reason": "srt 0.0.84 requires Node >= 22.12; its npm is used for every column in vm-run.sh"
   }
 }
-

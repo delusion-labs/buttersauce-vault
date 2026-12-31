@@ -310,14 +310,15 @@ pub async fn broker_via_daemon(client: &Client, opts: BrokerOpts) -> Result<Brok
         "github_app": opts.github_app,
         "cwd": opts.cwd,
         "argv0": opts.argv[0],
+        "argv": opts.argv,
         "timeout_s": opts.timeout_s,
-        "require_approval": opts.require_approval,
+        "require_approval": opts.require_approval && !crate::approval::configured(),
     });
     if let Some(approval) = opts.approval {
         start_body["approval"] = approval;
     }
 
-    let start = client.call("RunStart", start_body).await?;
+    let start = crate::approval::call_gated(client, "RunStart", start_body).await?;
     let session_id = start
         .get("session_id")
         .and_then(Value::as_str)
@@ -476,7 +477,10 @@ pub async fn broker_via_daemon(client: &Client, opts: BrokerOpts) -> Result<Brok
                             notify_send("Buttersauce Vault", "tripwire: phantom token blocked");
                             return WatchOutcome::Tripwire;
                         }
-                        Ok(event) if event.event == "end" => return WatchOutcome::Ended,
+                        Ok(event) if event.event == "end" => {
+                            killer.kill();
+                            return WatchOutcome::DaemonDisconnected;
+                        }
                         Ok(_) => {}
                         Err(_) => {
                             killer.kill();

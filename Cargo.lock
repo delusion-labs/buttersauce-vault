@@ -192,7 +192,7 @@ dependencies = [
 
 [[package]]
 name = "bsv"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "bsv-core",
  "bsv-sandbox",
@@ -212,7 +212,7 @@ dependencies = [
 
 [[package]]
 name = "bsv-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -242,9 +242,10 @@ dependencies = [
 
 [[package]]
 name = "bsv-sandbox"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "hex",
+ "libc",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
@@ -259,7 +260,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "buttersauce-vaultd"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "bsv-core",
  "clap",

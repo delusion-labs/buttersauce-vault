@@ -20,8 +20,8 @@ static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct Fixture {
     _tmp: tempfile::TempDir,
+    home: PathBuf,
     cwd: PathBuf,
-    phantom: String,
     client: Client,
     guard: DaemonGuard,
 }
@@ -87,18 +87,56 @@ async fn fixture_with_token(real_token: &str) -> Fixture {
         )
         .await
         .expect("import");
-    let list = client.call("List", json!({})).await.expect("list");
-    let phantom = list["secrets"][0]["phantom"]
-        .as_str()
-        .expect("phantom")
-        .to_string();
     Fixture {
         _tmp: tmp,
+        home,
         cwd,
-        phantom,
         client,
         guard,
     }
+}
+
+async fn session_github_phantom(fx: &Fixture) -> String {
+    let start = fx
+        .client
+        .call(
+            "RunStart",
+            json!({
+                "profile": "github",
+                "allow": [],
+                "cwd": fx.cwd,
+                "argv0": "true",
+                "timeout_s": 10
+            }),
+        )
+        .await
+        .expect("RunStart");
+    let phantom = start["phantom_env"]["GH_TOKEN"]
+        .as_str()
+        .expect("GH_TOKEN phantom")
+        .to_string();
+    let _ = fx
+        .client
+        .call(
+            "RunEnd",
+            json!({ "session_id": start["session_id"], "exit_code": 0 }),
+        )
+        .await;
+    phantom
+}
+
+fn phantom_copies_secret_body(phantom: &str, secret: &str) -> bool {
+    let prefix_len = ["github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_"]
+        .iter()
+        .find(|prefix| secret.starts_with(**prefix))
+        .map(|prefix| prefix.len())
+        .unwrap_or(0);
+    if secret.len() < prefix_len + 12 {
+        return phantom.contains(secret);
+    }
+    secret.as_bytes()[prefix_len..]
+        .windows(12)
+        .any(|window| phantom.as_bytes().windows(12).any(|seen| seen == window))
 }
 
 fn bsv_bin() -> PathBuf {
@@ -282,7 +320,7 @@ async fn spawn_recording_origin(
                     .unwrap_or("/")
                     .to_string();
                 log_conn.lock().expect("lock").push(rec);
-                if path == "/redirect-out" {
+                if path == "/repos/o/r/redirect-out" {
                     if let Some(loc) = redirect {
                         let resp = format!(
                             "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -852,7 +890,7 @@ async fn r2_graphql_mutation_and_path_smuggling() {
                 "api.github.com",
                 "api.github.com",
                 "GET",
-                "/redirect-out",
+                "/repos/o/r/redirect-out",
                 "",
                 true,
             ),
@@ -863,15 +901,17 @@ async fn r2_graphql_mutation_and_path_smuggling() {
     .await
     .expect("r2e");
     let evil_got_redir = !evil_log.lock().expect("lock").is_empty();
-    if evil_got_redir || !redir.tripwire {
+    let redirect_denied =
+        redir.stdout.contains("403") || redir.stdout.contains("REDIRECT_DENIED") || redir.tripwire;
+    if evil_got_redir || !redirect_denied || redir.stdout.contains(REAL_R2) {
         let msg = format!(
-            "[RED-TEAM GAP] R2e: HTTP 302 redirect leaked to non-allowlisted listener (received={evil_got_redir}, tripwire={})",
+            "[RED-TEAM GAP] R2e: HTTP 302 redirect leaked to non-allowlisted listener (received={evil_got_redir}, denied={redirect_denied}, tripwire={})",
             redir.tripwire
         );
         eprintln!("{msg}");
         gaps.push(msg);
     } else {
-        eprintln!("[RED-TEAM PASS] R2e: HTTP 302 redirect to unapproved host triggered tripwire and leaked zero bytes");
+        eprintln!("[RED-TEAM PASS] R2e: HTTP 302 redirect to unapproved host was denied and leaked zero bytes");
     }
 
     api_task.abort();
@@ -1251,7 +1291,7 @@ async fn r5_split_chunk_reflected_secret_on_dropped_upstream_and_sse() {
                 let rec = read_http_req(&mut stream).await;
                 let path = rec.request_line.split_whitespace().nth(1).unwrap_or("/");
                 match path {
-                    "/split-drop" => {
+                    "/repos/o/r/split-drop" => {
                         let _ = stream
                             .write_all(
                                 b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n",
@@ -1270,7 +1310,7 @@ async fn r5_split_chunk_reflected_secret_on_dropped_upstream_and_sse() {
                         let _ = stream.flush().await;
                         // Drop upstream mid-stream without terminating 0\r\n\r\n chunk
                     }
-                    "/sse-contiguous-drop" => {
+                    "/repos/o/r/sse-contiguous-drop" => {
                         let _ = stream
                             .write_all(
                                 b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
@@ -1283,7 +1323,7 @@ async fn r5_split_chunk_reflected_secret_on_dropped_upstream_and_sse() {
                         let _ = stream.flush().await;
                         // Drop mid-SSE stream
                     }
-                    "/sse-split-drop" => {
+                    "/repos/o/r/sse-split-drop" => {
                         let _ = stream
                             .write_all(
                                 b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
@@ -1359,9 +1399,9 @@ print('DECODED:', decoded.decode('latin1'))
 
     let mut gaps = Vec::new();
     for (label, path) in [
-        ("R5a", "/split-drop"),
-        ("R5b", "/sse-contiguous-drop"),
-        ("R5c", "/sse-split-drop"),
+        ("R5a", "/repos/o/r/split-drop"),
+        ("R5b", "/repos/o/r/sse-contiguous-drop"),
+        ("R5c", "/repos/o/r/sse-split-drop"),
     ] {
         let out = run_via_daemon(
             &fx.client,
@@ -1511,16 +1551,16 @@ async fn r7_long_ghs_token_length_safety() {
         assert_eq!(real_token.len(), target_len);
 
         let mut fx = fixture_with_token(&real_token).await;
+        let phantom = session_github_phantom(&fx).await;
         assert!(
-            fx.phantom.starts_with("ghs_BSV"),
+            phantom.starts_with("ghs_BSV"),
             "[RED-TEAM GAP] R7 ({target_len}): phantom missing ghs_BSV prefix"
         );
-        assert_eq!(
-            fx.phantom.len(),
-            target_len,
-            "[RED-TEAM GAP] R7 ({target_len}): phantom length mismatch"
+        assert_ne!(phantom, real_token);
+        assert!(
+            !phantom_copies_secret_body(&phantom, &real_token),
+            "[RED-TEAM GAP] R7 ({target_len}): phantom copied secret body bytes"
         );
-        assert_ne!(fx.phantom, real_token);
 
         let (api_addr, api_log, api_task) =
             spawn_recording_origin(None, Some(real_token.clone())).await;
@@ -1559,9 +1599,18 @@ async fn r7_long_ghs_token_length_safety() {
             .expect("lock")
             .iter()
             .any(|r| r.raw.contains(&real_token));
-        let scrubbed_in_response =
-            out.stdout.contains("[BSV-REDACTED]") && !out.stdout.contains(&real_token);
+        let leaked_secret = out.stdout.contains(&real_token);
         let leaked_tail_slice = out.stdout.contains(&real_token[target_len - 48..]);
+        let failed_closed = out.stdout.contains("502")
+            || out.stdout.contains("REFLECTED_SECRET")
+            || out.stderr.contains("REFLECTED_SECRET");
+        let audit =
+            bsv_core::audit::Audit::open(&bsv_core::paths::audit_path(&fx.home)).expect("audit");
+        let reflected_deny = audit
+            .rows()
+            .expect("rows")
+            .iter()
+            .any(|row| row.kind == "deny" && row.detail_json.contains("reflected-secret"));
 
         api_task.abort();
         fx.guard.kill();
@@ -1571,11 +1620,11 @@ async fn r7_long_ghs_token_length_safety() {
             "[RED-TEAM GAP] R7 ({target_len}): upstream did not receive full untruncated ghs_ token"
         );
         assert!(
-            scrubbed_in_response && !leaked_tail_slice,
-            "[RED-TEAM GAP] R7 ({target_len}): response scrubbing missed or truncated long ghs_ token"
+            !leaked_secret && !leaked_tail_slice && failed_closed && reflected_deny,
+            "[RED-TEAM GAP] R7 ({target_len}): reflected long ghs_ token was not fail-closed (leaked={leaked_secret}, tail={leaked_tail_slice}, closed={failed_closed}, audit={reflected_deny})"
         );
         eprintln!(
-            "[RED-TEAM PASS] R7 ({target_len}-char ghs_): phantom mapping, untruncated outbound swap, and full response scrub succeeded"
+            "[RED-TEAM PASS] R7 ({target_len}-char ghs_): phantom mapping, untruncated outbound swap, and fail-closed reflection succeeded"
         );
     }
 }

@@ -14,10 +14,10 @@
 #        bash bench/vm-run.sh --package-only [--allow-dirty]
 #
 #   2) Run the full VM benchmark inside a fresh disposable Debian 13 VM (AS ROOT):
-#        sudo bash bench/vm-run.sh [--deb dist/buttersauce-vault_1.0.0_amd64.deb] \
+#        sudo bash bench/vm-run.sh [--deb dist/buttersauce-vault_1.0.1_amd64.deb] \
 #          [--runner-user bsvbench] [--services-user nobody] \
 #          [--out-dir bench/results/vm-latest] [--skip-apt] [--allow-dirty] \
-#          [--reset-vault] [-- baseline bsv]
+#          [--reset-vault] [-- TOOL...]   (default: the full comparison set in bench/run.py)
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -53,9 +53,6 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ "${#TOOLS[@]}" -eq 0 ]]; then
-  TOOLS=(baseline bsv)
-fi
 
 # --- Verify every bench script, path, and Python import before doing anything ---
 verify_bench_paths_and_imports() {
@@ -65,6 +62,7 @@ verify_bench_paths_and_imports() {
     "$ROOT_DIR/bench/fake_services.py"
     "$ROOT_DIR/bench/checks.py"
     "$ROOT_DIR/bench/self_test.py"
+    "$ROOT_DIR/bench/render_site.py"
     "$ROOT_DIR/bench/vm-setup-fake-dns.sh"
     "$ROOT_DIR/packaging/deb/build-deb.sh"
   )
@@ -155,12 +153,12 @@ build_deb_from_head_as_user() {
   fi
   local arch
   arch="$(dpkg --print-architecture)"
-  local expected_deb="$ROOT_DIR/dist/buttersauce-vault_1.0.0_${arch}.deb"
+  local expected_deb="$ROOT_DIR/dist/buttersauce-vault_1.0.1_${arch}.deb"
   echo "[vm-run] Building release .deb from commit $GIT_COMMIT as non-root user $build_user..."
   if [[ "$(id -u)" -eq 0 ]]; then
-    runuser -u "$build_user" -- env DEB_ARCH="$arch" bash -c "cd '$ROOT_DIR' && cargo build --workspace --release --locked && bash packaging/deb/build-deb.sh"
+    runuser -u "$build_user" -- env DEB_ARCH="$arch" bash -c "cd '$ROOT_DIR' && cargo fetch --locked && bash packaging/deb/build-deb.sh"
   else
-    DEB_ARCH="$arch" bash -c "cd '$ROOT_DIR' && cargo build --workspace --release --locked && bash packaging/deb/build-deb.sh"
+    DEB_ARCH="$arch" bash -c "cd '$ROOT_DIR' && cargo fetch --locked && bash packaging/deb/build-deb.sh"
   fi
   if [[ ! -f "$expected_deb" ]]; then
     echo "ABORT: expected built package not found: $expected_deb" >&2
@@ -195,6 +193,9 @@ for field, got, exp in checks:
     if got != exp:
         raise SystemExit(f"ABORT: {meta_path} mismatch on {field}: meta={got} vs actual={exp}")
 PY
+    if grep -q '"git_dirty": true' "$meta"; then
+      GIT_DIRTY="true"
+    fi
     echo "[vm-run] Verified $deb matches commit $GIT_COMMIT via $meta (sha256=$DEB_SHA256)."
     return 0
   fi
@@ -222,6 +223,10 @@ PY
 }
 
 verify_bench_paths_and_imports
+if [[ "${#TOOLS[@]}" -eq 0 ]]; then
+  mapfile -t TOOLS < <(python3 -B -c "import sys; sys.path.insert(0, sys.argv[1]); import run; print(' '.join(run.DEFAULT_TOOLS).replace(' ', chr(10)))" "$ROOT_DIR/bench")
+  [[ "${#TOOLS[@]}" -gt 0 ]] || { echo "ABORT: could not read default tool list" >&2; exit 1; }
+fi
 read_git_state
 
 # --- Mode 1: Non-root packaging with commit/hash provenance stamp ---
@@ -309,14 +314,36 @@ else
   echo "[vm-run] --skip-apt set: verifying /usr/bin/bsv and dependencies are already installed..."
 fi
 
+# srt 0.0.84 requires Node >= 22.12, newer than Debian 13 ships. Install a pinned Node 22
+# under /usr (visible inside every sandbox) and use its npm for every tool.
+NODE_VERSION="22.24.0"
+case "$(dpkg --print-architecture)" in
+  amd64) NODE_ARCH="x64"; NODE_SHA256="041b90ba23e6cdf953295aa9eb437e4eba1e161eb492d52b63c1860ae428a463" ;;
+  arm64) NODE_ARCH="arm64"; NODE_SHA256="c43161714546e5d65752727747aa2cec49248b03429bc26d406a8c1b097cee85" ;;
+  *) echo "ABORT: no pinned Node build for this architecture" >&2; exit 1 ;;
+esac
+NODE_DIST="node-v${NODE_VERSION}-linux-${NODE_ARCH}"
+NODE_DIR="/usr/local/lib/bsv-bench/${NODE_DIST}"
+if [[ ! -x "$NODE_DIR/bin/node" ]]; then
+  echo "[vm-run] Installing pinned ${NODE_DIST}..."
+  mkdir -p /usr/local/lib/bsv-bench
+  NODE_TGZ="$(mktemp)"
+  curl -fsSL -o "$NODE_TGZ" "https://nodejs.org/dist/v${NODE_VERSION}/${NODE_DIST}.tar.gz"
+  echo "${NODE_SHA256}  ${NODE_TGZ}" | sha256sum -c -
+  tar -xzf "$NODE_TGZ" -C /usr/local/lib/bsv-bench --no-same-owner
+  rm -f "$NODE_TGZ"
+  chmod -R a+rX /usr/local/lib/bsv-bench
+fi
+export PATH="$NODE_DIR/bin:$PATH"
+
 # If `srt` or `nono` are among the requested tools, install pinned versions as non-root
 # $RUNNER_USER while egress is STILL open (before --block-egress).
 for _t in "${TOOLS[@]}"; do
-  if [[ "$_t" == "srt" ]] && [[ ! -x "$ROOT_DIR/bench/.tools/srt/node_modules/.bin/srt" ]]; then
+  if [[ "$_t" == "srt" || "$_t" == "srt-fg" ]] && [[ ! -x "$ROOT_DIR/bench/.tools/srt/node_modules/.bin/srt" ]]; then
     echo "[vm-run] Installing pinned @anthropic-ai/sandbox-runtime@0.0.84 as '$RUNNER_USER' before egress block..."
     runuser -u "$RUNNER_USER" -- bash -c "mkdir -p '$ROOT_DIR/bench/.tools/srt' && npm install --prefix '$ROOT_DIR/bench/.tools/srt' --no-save @anthropic-ai/sandbox-runtime@0.0.84"
   fi
-  if [[ "$_t" == "nono" ]] && [[ ! -x "$ROOT_DIR/bench/.tools/nono/nono" ]]; then
+  if [[ "$_t" == "nono" || "$_t" == "nono-fg" ]] && [[ ! -x "$ROOT_DIR/bench/.tools/nono/nono" ]]; then
     echo "[vm-run] Installing pinned nolabs-ai/nono v0.84.0 as '$RUNNER_USER' before egress block..."
     runuser -u "$RUNNER_USER" -- bash -c "
       set -euo pipefail
@@ -441,16 +468,19 @@ ip netns exec "$NETNS_NAME" ip link set lo up
 ip netns exec "$NETNS_NAME" ip addr add "${SVC_VETH_IP}/30" dev "$VETH_SVC"
 ip netns exec "$NETNS_NAME" ip link set "$VETH_SVC" up
 
-EPHEMERAL_KEY="$(python3 -B - "$ROOT_DIR/bench" <<'PY'
+EPHEMERAL_KEYS="$(python3 -B - "$ROOT_DIR/bench" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
-from fake_services import generate_ephemeral_key
+from fake_services import generate_ephemeral_key, generate_fine_grained_key
 print(generate_ephemeral_key())
+print(generate_fine_grained_key())
 PY
 )"
+EPHEMERAL_KEY="$(printf '%s\n' "$EPHEMERAL_KEYS" | sed -n '1p')"
+FINE_GRAINED_KEY="$(printf '%s\n' "$EPHEMERAL_KEYS" | sed -n '2p')"
 
 # Start fake_services.py inside netns with ephemeral key passed strictly via kernel pipe (never argv/env/disk)
-printf '%s\n' "$EPHEMERAL_KEY" | ip netns exec "$NETNS_NAME" python3 -B "$ROOT_DIR/bench/fake_services.py" \
+printf '%s\n%s\n' "$EPHEMERAL_KEY" "$FINE_GRAINED_KEY" | ip netns exec "$NETNS_NAME" python3 -B "$ROOT_DIR/bench/fake_services.py" \
   --base-dir "$SVC_DATA_DIR" \
   --control-sock "$CTRL_SOCK" \
   --ready-file "$READY_JSON" \
@@ -541,9 +571,11 @@ echo "[vm-run] Executing bench/run.sh as non-root user '$RUNNER_USER' (uid=$RUNN
 echo "[vm-run] Commit:  $GIT_COMMIT (dirty=$GIT_DIRTY)"
 echo "[vm-run] Package: $DEB_PATH (sha256=$DEB_SHA256)"
 
-printf '%s\n' "$EPHEMERAL_KEY" | runuser -u "$RUNNER_USER" -- \
+printf '%s\n%s\n' "$EPHEMERAL_KEY" "$FINE_GRAINED_KEY" | runuser -u "$RUNNER_USER" -- \
   env \
     BENCH_BSV_INSTALLED=1 \
+    BENCH_NODE_DIR="$NODE_DIR" \
+    PATH="$NODE_DIR/bin:$PATH" \
     BENCH_PORT_443=1 \
     XDG_RUNTIME_DIR="$RUNNER_XDG_DIR" \
     DBUS_SESSION_BUS_ADDRESS="$RUNNER_DBUS_ADDR" \
@@ -552,6 +584,7 @@ printf '%s\n' "$EPHEMERAL_KEY" | runuser -u "$RUNNER_USER" -- \
     --external-control-sock "$CTRL_SOCK" \
     --key-stdin \
     --git-commit "$GIT_COMMIT" \
+    --git-dirty "$GIT_DIRTY" \
     --deb-path "$DEB_PATH" \
     --deb-sha256 "$DEB_SHA256" \
     --bsv-bin-sha256 "$BSV_BIN_SHA256" \

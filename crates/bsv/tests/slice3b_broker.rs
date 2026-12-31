@@ -5,12 +5,13 @@ use std::time::{Duration, Instant};
 
 use bsv::broker::{broker_via_daemon, BrokerFormat, BrokerOpts};
 use bsv::run::{ensure_daemon, ensure_unlocked};
-use bsv_core::approver::{self, ApprovalPayload};
+use bsv_core::approver::{self, PendingChallenge};
 use bsv_core::client::Client;
 use bsv_core::mock::{spawn_mock, MockRoute};
 use bsv_core::paths::{ensure_home, ensure_runtime};
 use bsv_core::policy::{sign_policy, OrgPolicy};
-use ed25519_dalek::{Signer, SigningKey};
+use bsv_core::signer;
+use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
@@ -173,7 +174,12 @@ print(resp.decode('latin1'))
     assert!(outcome.loopback_addr.is_none());
     assert!(outcome.stdout.contains("ENV_DUMP_OK"));
     assert!(
-        outcome.stdout.contains("reflected:[BSV-REDACTED]"),
+        outcome.stdout.contains("502") || outcome.stdout.contains("REFLECTED_SECRET"),
+        "{}",
+        outcome.stdout
+    );
+    assert!(
+        !outcome.stdout.contains("reflected:[BSV-REDACTED]"),
         "{}",
         outcome.stdout
     );
@@ -184,6 +190,11 @@ print(resp.decode('latin1'))
     assert!(parsed.get("BSV_PROXY_SOCK").is_some());
     assert!(parsed.get("SSL_CERT_FILE").is_some());
     assert!(!fmt.contains(real_secret));
+    let audit = client.call("AuditList", json!({})).await.expect("audit");
+    assert!(
+        audit.to_string().contains("reflected-secret"),
+        "reflected credential must write a deny audit row: {audit}"
+    );
 
     // Refuses to run without a command (even with --format) so no orphan sockets are created.
     let err = broker_via_daemon(
@@ -330,7 +341,12 @@ print(body.decode('latin1'))
     let addr = outcome.loopback_addr.expect("loopback addr");
     assert!(addr.ip().is_loopback());
     assert!(
-        outcome.stdout.contains("loopback-ok:[BSV-REDACTED]"),
+        outcome.stdout.contains("502") || outcome.stdout.contains("REFLECTED_SECRET"),
+        "{}",
+        outcome.stdout
+    );
+    assert!(
+        !outcome.stdout.contains("loopback-ok:[BSV-REDACTED]"),
         "{}",
         outcome.stdout
     );
@@ -620,34 +636,17 @@ async fn broker_enforces_org_policy_narrowing_and_paired_device_approval() {
     }
     let item = pending_item.expect("pending approval");
     let approval_id = item["id"].as_str().expect("id").to_string();
-    let payload = ApprovalPayload {
-        version: 1,
-        vault_id: item["vault_id"].as_str().expect("vault_id").to_string(),
-        key_id: key_id.clone(),
-        challenge_nonce: item["challenge_nonce"]
+    assert!(
+        item["encoded"]
             .as_str()
-            .expect("challenge_nonce")
-            .to_string(),
-        requester_uid: item["requester_uid"].as_u64().expect("uid") as u32,
-        session_id: None,
-        action: "run_session".into(),
-        host: item["host"].as_str().expect("host").to_string(),
-        repo: item["repo"].as_str().unwrap_or("").to_string(),
-        branch: item["branch"].as_str().unwrap_or("").to_string(),
-        method: item["method"].as_str().unwrap_or("").to_string(),
-        path_or_ref: item["path_or_ref"]
-            .as_str()
-            .expect("path_or_ref")
-            .to_string(),
-        payload_sha256: item["payload_sha256"]
-            .as_str()
-            .expect("payload_sha256")
-            .to_string(),
-        issued_at: item["issued_at"].as_i64().expect("issued_at"),
-        expires_at: item["expires_at"].as_i64().expect("expires_at"),
-    };
-    let canonical = approver::canonical_signing_bytes(&payload).expect("canonical");
-    let sig = hex::encode(approver_sk.sign(&canonical).to_bytes());
+            .is_some_and(|encoded| encoded.starts_with("bsvc1.")),
+        "ApprovalList entries must include encoded: {item}"
+    );
+    let challenge: PendingChallenge =
+        signer::decode_challenge(item["encoded"].as_str().expect("encoded")).expect("decode");
+    assert_eq!(challenge.scope.action, "run_session");
+    let payload = challenge.payload_for_key(&key_id);
+    let sig = approver::sign_approval(&payload, &approver_seed).expect("sign");
     client
         .call(
             "ApprovalDecide",
@@ -706,7 +705,7 @@ async fn broker_loopback_standard_https_proxy_client_and_pdeathsig_cleanup() {
 
     // 1. Standard Python urllib HTTPS_PROXY client (zero BSV_PROXY_SOCK custom code!)
     let std_client_py = r#"
-import os, ssl, urllib.request
+import os, ssl, urllib.error, urllib.request
 assert os.environ['HTTPS_PROXY'].startswith('http://bsv:')
 assert os.environ['HTTP_PROXY'] == os.environ['HTTPS_PROXY']
 assert '127.0.0.1' in os.environ['NO_PROXY']
@@ -715,8 +714,11 @@ req = urllib.request.Request(
     'https://api.github.com/repos/my-org/demo',
     headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN']},
 )
-with urllib.request.urlopen(req, context=ctx, timeout=10) as r:
-    print(r.status, r.read().decode('utf-8'))
+try:
+    with urllib.request.urlopen(req, context=ctx, timeout=10) as r:
+        print(r.status, r.read().decode('utf-8'))
+except urllib.error.HTTPError as e:
+    print(e.code, e.read().decode('utf-8', 'replace'))
 "#;
     let outcome = broker_via_daemon(
         &client,
@@ -739,8 +741,9 @@ with urllib.request.urlopen(req, context=ctx, timeout=10) as r:
     .await
     .expect("standard HTTPS_PROXY client");
     assert_eq!(outcome.code, 0, "stderr={}", outcome.stderr);
+    assert!(outcome.stdout.contains("502"), "{}", outcome.stdout);
     assert!(
-        outcome.stdout.contains("200 std-proxy-ok:[BSV-REDACTED]"),
+        !outcome.stdout.contains("std-proxy-ok:[BSV-REDACTED]"),
         "{}",
         outcome.stdout
     );

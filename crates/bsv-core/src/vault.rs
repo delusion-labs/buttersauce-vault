@@ -226,6 +226,16 @@ impl Vault {
         Ok(found.is_some())
     }
 
+    /// Write several secrets atomically.
+    pub fn put_all(&self, items: &[(String, String, Zeroizing<String>)]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for (name, kind, value) in items {
+            self.put(name, kind, value)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn remove(&self, name: &str) -> Result<()> {
         let n = self
             .conn
@@ -234,5 +244,43 @@ impl Vault {
             return Err(BsvError::msg(format!("secret `{name}` not found")));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(name: &str, value: &str) -> (String, String, Zeroizing<String>) {
+        (name.into(), "openai".into(), Zeroizing::new(value.into()))
+    }
+
+    #[test]
+    fn put_all_rolls_back_every_write_when_one_fails() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("vault.sqlite");
+        let vault = Vault::init(&path, "correct horse battery").unwrap();
+        vault.put("kept", "openai", "original-value-0001").unwrap();
+
+        let failed = vault.put_all(&[
+            item("kept", "replacement-value-0002"),
+            item("fresh", "fresh-value-00000003"),
+            item("broken", ""),
+        ]);
+        assert!(failed.is_err());
+        assert_eq!(*vault.get("kept").unwrap().value, "original-value-0001");
+        assert!(!vault.contains("fresh").unwrap());
+        assert_eq!(vault.list().unwrap().len(), 1);
+
+        vault
+            .put_all(&[
+                item("kept", "replacement-value-0002"),
+                item("fresh", "fresh-value-00000003"),
+            ])
+            .unwrap();
+        drop(vault);
+        let vault = Vault::unlock(&path, "correct horse battery").unwrap();
+        assert_eq!(*vault.get("kept").unwrap().value, "replacement-value-0002");
+        assert_eq!(*vault.get("fresh").unwrap().value, "fresh-value-00000003");
     }
 }

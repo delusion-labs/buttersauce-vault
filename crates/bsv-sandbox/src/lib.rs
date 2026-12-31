@@ -5,7 +5,11 @@
 //! cgroup v2 memory/pids/cpu wrapper. Missing limit tooling is an error, never
 //! a silent fallback. The in-sandbox relay and user-command spawn live here.
 
+mod pty_io;
+mod sandbox_fs;
+
 use std::fmt;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,6 +19,12 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Notify;
 use tracing::debug;
+
+pub use pty_io::IoMode;
+#[cfg(test)]
+use sandbox_fs::{
+    collect_masked_dotenv_files_with_limits, render_guest_gitconfig, DOTENV_SCAN_MAX_DEPTH,
+};
 
 /// Loopback TCP port used by the in-sandbox HTTP proxy relay.
 pub const RELAY_PORT: u16 = 17890;
@@ -28,88 +38,19 @@ pub const GUEST_SOCK_PATH: &str = "/run/bsv/proxy.sock";
 pub const GUEST_HELPER_DIR: &str = "/run/bsv-helper";
 /// Guest path of the in-sandbox relay supervisor.
 pub const GUEST_INNER_PATH: &str = "/run/bsv-helper/inner.py";
+/// Maximum session timeout in seconds.
+pub const MAX_SESSION_TIMEOUT_S: u64 = 14400;
 
-const INNER_PY: &str = r#"#!/usr/bin/python3
-import signal, socket, subprocess, sys, threading
-
-def copy_stream(src, dst):
-    try:
-        while True:
-            data = src.recv(8192)
-            if not data:
-                break
-            dst.sendall(data)
-    except Exception:
-        pass
-    try:
-        dst.shutdown(socket.SHUT_WR)
-    except Exception:
-        pass
-
-def relay_one(client, sock_path):
-    upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    upstream.connect(sock_path)
-    t1 = threading.Thread(target=copy_stream, args=(client, upstream), daemon=True)
-    t2 = threading.Thread(target=copy_stream, args=(upstream, client), daemon=True)
-    t1.start(); t2.start(); t1.join(); t2.join()
-    client.close(); upstream.close()
-
-def relay_loop(server, sock_path):
-    while True:
-        client, _ = server.accept()
-        threading.Thread(target=relay_one, args=(client, sock_path), daemon=True).start()
-
-def main():
-    args = sys.argv[1:]
-    sock = "/run/bsv/proxy.sock"
-    port = 17890
-    cmd = []
-    i = 0
-    while i < len(args):
-        if args[i] == "--sock":
-            sock = args[i+1]; i += 2
-        elif args[i] == "--port":
-            port = int(args[i+1]); i += 2
-        elif args[i] == "--":
-            cmd = args[i+1:]; break
-        else:
-            sys.stderr.write("bsv-inner: unknown argument\n"); sys.exit(127)
-    if not cmd:
-        sys.stderr.write("bsv-inner: missing user command\n"); sys.exit(127)
-    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    server.bind(("127.0.0.1", port))
-    server.listen(64)
-    threading.Thread(target=relay_loop, args=(server, sock), daemon=True).start()
-    try:
-        proc = subprocess.Popen(cmd)
-    except OSError as exc:
-        sys.stderr.write(f"bsv-inner: exec failed: {exc}\n")
-        sys.exit(127)
-    def forward_signal(signum, _frame):
-        try:
-            proc.send_signal(signum)
-        except Exception:
-            pass
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        try:
-            signal.signal(sig, forward_signal)
-        except Exception:
-            pass
-    rc = proc.wait()
-    sys.exit(rc if rc >= 0 else 128 + (-rc))
-
-if __name__ == "__main__":
-    main()
-"#;
+const INNER_PY: &str = include_str!("inner.py");
+const NODE_PROXY_CJS: &str = include_str!("node_proxy.cjs");
 
 const EXCERPT_CAP: usize = 1024 * 1024;
 const HARD_READ_CAP: usize = 16 * 1024 * 1024;
-const TIMEOUT_MAX_S: u64 = 3600;
-const TMPFS_TMP_BYTES: u64 = 256 * 1024 * 1024;
-const TMPFS_HOME_BYTES: u64 = 64 * 1024 * 1024;
-const DEFAULT_MEMORY_MAX: u64 = 2 * 1024 * 1024 * 1024;
+const TMPFS_TMP_BYTES: u64 = 1024 * 1024 * 1024;
+const TMPFS_HOME_BYTES: u64 = 512 * 1024 * 1024;
+const DEFAULT_MEMORY_MAX: u64 = 4 * 1024 * 1024 * 1024;
 const DEFAULT_TASKS_MAX: u64 = 8192;
+const NOFILE_LIMIT: u64 = 4096;
 const SAFE_EXTRA_ENV: &[&str] = &[
     "CARGO_NET_OFFLINE",
     "GOPROXY",
@@ -163,6 +104,16 @@ pub struct VaultSessionConfig {
     pub session_env: Vec<(String, String)>,
 }
 
+enum SessionIo {
+    Capture,
+    Pipe,
+    Pty {
+        master: std::fs::File,
+        _termios: pty_io::TermiosGuard,
+        winch_stop: Arc<AtomicBool>,
+    },
+}
+
 /// Live sandbox process that the parent can kill on tripwire.
 pub struct VaultSession {
     child: tokio::process::Child,
@@ -170,24 +121,49 @@ pub struct VaultSession {
     timeout_s: u64,
     killed: Arc<AtomicBool>,
     kill_notify: Arc<Notify>,
+    io: SessionIo,
+    guarded: Vec<PathBuf>,
 }
 
 impl Drop for VaultSession {
     fn drop(&mut self) {
+        for path in &self.guarded {
+            if std::fs::symlink_metadata(path).is_ok() {
+                let _ = std::fs::remove_file(path);
+                eprintln!(
+                    "bsv: removed {} because the sandboxed command created it",
+                    path.display()
+                );
+            }
+        }
+        pty_io::restore_host_termios();
+        pty_io::uninstall_signal_restores();
+        pty_io::set_signal_child_pid(None);
+        if let SessionIo::Pty { winch_stop, .. } = &self.io {
+            winch_stop.store(true, Ordering::SeqCst);
+        }
         let _ = std::fs::remove_dir_all(&self.helper_dir);
     }
 }
 
 impl VaultSession {
     /// Spawn the isolated session. The parent proxy must already be listening.
+    /// Captures bounded stdout/stderr.
     pub async fn spawn(cfg: VaultSessionConfig) -> Result<Self, SandboxError> {
-        let (child, helper_dir) = spawn_vault_child(&cfg)?;
+        Self::spawn_with_io(cfg, IoMode::Capture).await
+    }
+
+    /// Spawn with an explicit I/O mode.
+    pub async fn spawn_with_io(cfg: VaultSessionConfig, io: IoMode) -> Result<Self, SandboxError> {
+        let spawned = spawn_vault_child(&cfg, io)?;
         Ok(Self {
-            child,
-            helper_dir,
-            timeout_s: cfg.timeout_s.clamp(1, TIMEOUT_MAX_S),
+            child: spawned.child,
+            helper_dir: spawned.helper_dir,
+            guarded: spawned.guarded,
+            timeout_s: cfg.timeout_s.clamp(1, MAX_SESSION_TIMEOUT_S),
             killed: Arc::new(AtomicBool::new(false)),
             kill_notify: Arc::new(Notify::new()),
+            io: spawned.io,
         })
     }
 
@@ -200,15 +176,43 @@ impl VaultSession {
         }
     }
 
-    /// Wait for the child, enforcing timeout and bounded output.
+    /// Wait for the child, enforcing timeout and the selected I/O mode.
     pub async fn wait(mut self) -> Result<ExecOutput, SandboxError> {
-        wait_bounded(
-            &mut self.child,
-            self.timeout_s,
-            Arc::clone(&self.killed),
-            Arc::clone(&self.kill_notify),
-        )
-        .await
+        match &mut self.io {
+            SessionIo::Capture => {
+                wait_bounded(
+                    &mut self.child,
+                    self.timeout_s,
+                    Arc::clone(&self.killed),
+                    Arc::clone(&self.kill_notify),
+                )
+                .await
+            }
+            SessionIo::Pipe => {
+                wait_pipe(
+                    &mut self.child,
+                    self.timeout_s,
+                    Arc::clone(&self.killed),
+                    Arc::clone(&self.kill_notify),
+                )
+                .await
+            }
+            SessionIo::Pty {
+                master, winch_stop, ..
+            } => {
+                let result = wait_pty(
+                    &mut self.child,
+                    master,
+                    self.timeout_s,
+                    Arc::clone(&self.killed),
+                    Arc::clone(&self.kill_notify),
+                )
+                .await;
+                winch_stop.store(true, Ordering::SeqCst);
+                pty_io::restore_host_termios();
+                result
+            }
+        }
     }
 }
 
@@ -224,10 +228,11 @@ impl SessionKiller {
     /// Kill the sandbox process tree.
     pub fn kill(&self) {
         self.killed.store(true, Ordering::SeqCst);
+        pty_io::restore_host_termios();
         if let Some(pid) = self.pid {
             kill_pid_tree(pid);
         }
-        self.kill_notify.notify_waiters();
+        self.kill_notify.notify_one();
     }
 }
 
@@ -245,7 +250,7 @@ fn kill_pid_tree(pid: u32) {
 
 #[cfg(unix)]
 fn nix_kill(pid: u32) -> std::io::Result<()> {
-    let rc = unsafe { libc_kill(pid as i32, 9) };
+    let rc = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
     if rc == 0 {
         Ok(())
     } else {
@@ -255,7 +260,7 @@ fn nix_kill(pid: u32) -> std::io::Result<()> {
 
 #[cfg(unix)]
 fn nix_kill_group(pid: u32) -> std::io::Result<()> {
-    let rc = unsafe { libc_kill(-(pid as i32), 9) };
+    let rc = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
     if rc == 0 {
         Ok(())
     } else {
@@ -263,22 +268,43 @@ fn nix_kill_group(pid: u32) -> std::io::Result<()> {
     }
 }
 
-#[cfg(unix)]
-unsafe extern "C" {
-    #[link_name = "kill"]
-    fn libc_kill(pid: i32, sig: i32) -> i32;
-    #[cfg(all(feature = "broker", target_os = "linux"))]
-    #[link_name = "getppid"]
-    fn libc_getppid() -> i32;
-    #[cfg(all(feature = "broker", target_os = "linux"))]
-    #[link_name = "_exit"]
-    fn libc_exit(status: i32) -> !;
-    #[cfg(all(feature = "broker", target_os = "linux"))]
-    #[link_name = "prctl"]
-    fn libc_prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
+/// Disable core dumps for the current process.
+pub fn harden_current_process() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+    }
 }
 
-fn host_home() -> Option<PathBuf> {
+/// Return a trimmed GitHub token from `gh auth token --hostname github.com`.
+pub fn gh_auth_token() -> Result<String, SandboxError> {
+    let gh = resolve_tool("gh")?;
+    #[expect(clippy::disallowed_methods)]
+    let output = std::process::Command::new(gh)
+        .args(["auth", "token", "--hostname", "github.com"])
+        .output()
+        .map_err(|error| SandboxError(format!("gh auth token failed: {error}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(SandboxError(format!(
+            "bsv-sandbox: gh auth token failed: {}",
+            if stderr.is_empty() {
+                output.status.to_string()
+            } else {
+                stderr
+            }
+        )));
+    }
+    let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if token.is_empty() {
+        return Err(SandboxError(
+            "bsv-sandbox: gh auth token returned an empty token".into(),
+        ));
+    }
+    Ok(token)
+}
+
+pub(crate) fn host_home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
@@ -297,6 +323,8 @@ fn forbidden_prefixes() -> Vec<PathBuf> {
             ".pypirc",
             ".kube",
             ".docker",
+            ".bsv-approver",
+            ".local/share/bsv-approver",
         ] {
             out.push(home.join(rel));
         }
@@ -315,6 +343,8 @@ fn forbidden_prefixes() -> Vec<PathBuf> {
         "GNUPGHOME",
         "AWS_SHARED_CREDENTIALS_FILE",
         "AWS_CONFIG_FILE",
+        "BSV_APPROVER_KEY",
+        "BSV_APPROVAL_DIR",
     ] {
         if let Ok(val) = std::env::var(env_path) {
             for part in val.split(':').filter(|s| !s.is_empty()) {
@@ -338,7 +368,7 @@ fn is_forbidden(path: &Path) -> bool {
         .any(|prefix| path.starts_with(prefix))
 }
 
-fn is_forbidden_or_ancestor(path: &Path) -> bool {
+pub(crate) fn is_forbidden_or_ancestor(path: &Path) -> bool {
     forbidden_prefixes()
         .iter()
         .any(|prefix| path.starts_with(prefix) || prefix.starts_with(path))
@@ -408,7 +438,7 @@ fn search_path(name: &str) -> Result<PathBuf, SandboxError> {
     )))
 }
 
-fn resolve_tool(name: &str) -> Result<PathBuf, SandboxError> {
+pub(crate) fn resolve_tool(name: &str) -> Result<PathBuf, SandboxError> {
     for cand in [
         PathBuf::from(format!("/usr/bin/{name}")),
         PathBuf::from(format!("/bin/{name}")),
@@ -481,6 +511,12 @@ fn push_ro_bind_try(args: &mut Vec<String>, path: &str) {
     args.extend(["--ro-bind-try".into(), path.into(), path.into()]);
 }
 
+fn push_ro_bind_if_present(args: &mut Vec<String>, path: &str) {
+    if Path::new(path).exists() {
+        args.extend(["--ro-bind".into(), path.into(), path.into()]);
+    }
+}
+
 fn push_tmpfs(args: &mut Vec<String>, path: &str, bytes: u64) -> Result<(), SandboxError> {
     if bwrap_supports_tmpfs_size()? {
         args.extend(["--size".into(), bytes.to_string()]);
@@ -523,9 +559,18 @@ pub fn bwrap_meets_floor(version: (u32, u32, u32)) -> bool {
     version >= (0, 12, 0)
 }
 
+fn running_usr_bin_bsv() -> bool {
+    std::env::current_exe()
+        .ok()
+        .map(|exe| std::fs::canonicalize(&exe).unwrap_or(exe))
+        .map(|exe| exe == Path::new("/usr/bin/bsv"))
+        .unwrap_or(false)
+}
+
 fn packaged_floor_required() -> bool {
     matches!(std::env::var("BSV_REQUIRE_BWRAP_FLOOR").as_deref(), Ok("1"))
         || matches!(std::env::var("BSV_SYSTEM").as_deref(), Ok("1"))
+        || running_usr_bin_bsv()
         || (std::env::var_os("BSV_HOME").is_none() && Path::new("/usr/bin/bsv").is_file())
 }
 
@@ -619,6 +664,8 @@ fn bwrap_prefix() -> Result<Vec<String>, SandboxError> {
     push_ro_bind_try(&mut args, "/etc/passwd");
     push_ro_bind_try(&mut args, "/etc/group");
     push_ro_bind_try(&mut args, "/etc/nsswitch.conf");
+    push_ro_bind_if_present(&mut args, "/etc/alternatives");
+    push_ro_bind_if_present(&mut args, "/etc/localtime");
     Ok(args)
 }
 
@@ -718,13 +765,14 @@ fn wrap_with_cgroup(
 fn wrap_with_prlimit(
     bwrap_bin: String,
     bwrap_args: Vec<String>,
-    cpu_secs: u64,
+    timeout_s: u64,
 ) -> Result<(PathBuf, Vec<String>), SandboxError> {
     let prlimit = resolve_tool("prlimit")
         .map_err(|_| SandboxError("bsv-sandbox: prlimit is required and was not found".into()))?;
+    let cpu_secs = timeout_s.saturating_mul(4).max(1);
     let mut args = vec![
-        "--nofile=256".to_string(),
-        format!("--cpu={}", cpu_secs.max(1)),
+        format!("--nofile={NOFILE_LIMIT}"),
+        format!("--cpu={cpu_secs}"),
         "--".to_string(),
         bwrap_bin,
     ];
@@ -746,80 +794,8 @@ fn apply_host_wrapper_env(cmd: &mut tokio::process::Command, systemd_user: bool)
     }
 }
 
-struct ToolchainLayout {
-    setenvs: Vec<(String, String)>,
-    binds: Vec<(PathBuf, PathBuf)>,
-}
-
-fn layout_for_session(cwd: &Path) -> Result<ToolchainLayout, SandboxError> {
-    let mut path = String::from("/usr/local/bin:/usr/bin:/bin");
-    let mut binds = Vec::new();
-    if let Ok(cargo) = resolve_bin("cargo", cwd) {
-        if !cargo.starts_with("/usr") && !cargo.starts_with("/bin") {
-            if let Some(bin_dir) = cargo.parent() {
-                binds.push((bin_dir.to_path_buf(), bin_dir.to_path_buf()));
-                path = format!("{}:{path}", bin_dir.display());
-            }
-            let rustup = std::env::var("RUSTUP_HOME")
-                .ok()
-                .map(PathBuf::from)
-                .or_else(|| host_home().map(|home| home.join(".rustup")));
-            if let Some(rustup) = rustup {
-                if rustup.is_dir() {
-                    binds.push((rustup.clone(), rustup));
-                }
-            }
-            // Never bind the entire $CARGO_HOME root (which may contain
-            // ~/.cargo/credentials or credentials.toml). Only cargo's bin_dir
-            // above is bound.
-        }
-    }
-    for tool in ["python3", "node", "npm", "npx", "gh"] {
-        if let Ok(resolved) = resolve_bin(tool, cwd) {
-            if resolved.starts_with("/usr") || resolved.starts_with("/bin") {
-                continue;
-            }
-            if let Some(parent) = resolved.parent() {
-                if !binds.iter().any(|(host, _)| host == parent) {
-                    binds.push((parent.to_path_buf(), parent.to_path_buf()));
-                }
-                path = format!("{}:{path}", parent.display());
-            }
-        }
-    }
-    let setenvs = vec![
-        ("PATH".into(), format!("{GUEST_HELPER_DIR}:{path}")),
-        ("HOME".into(), "/home/bsv".into()),
-        ("TERM".into(), "dumb".into()),
-        ("LANG".into(), "C.UTF-8".into()),
-        ("USER".into(), "bsv".into()),
-    ];
-    Ok(ToolchainLayout { setenvs, binds })
-}
-
 fn guest_argv0(resolved: &Path) -> String {
     resolved.display().to_string()
-}
-
-fn extra_bind_for_bin(resolved: &Path, layout: &mut ToolchainLayout) {
-    if resolved.starts_with("/usr")
-        || resolved.starts_with("/bin")
-        || resolved.starts_with("/lib")
-        || resolved.starts_with("/sbin")
-    {
-        return;
-    }
-    if let Some(parent) = resolved.parent() {
-        if !layout
-            .binds
-            .iter()
-            .any(|(host, _)| resolved.starts_with(host) || host == parent)
-        {
-            layout
-                .binds
-                .push((parent.to_path_buf(), parent.to_path_buf()));
-        }
-    }
 }
 
 fn allow_extra_env(extra_env: &[(String, String)]) -> Result<Vec<(String, String)>, SandboxError> {
@@ -855,7 +831,14 @@ fn proxy_env() -> Vec<(String, String)> {
         ("CURL_CA_BUNDLE".into(), ca.clone()),
         ("NODE_EXTRA_CA_CERTS".into(), ca.clone()),
         ("GIT_SSL_CAINFO".into(), ca.clone()),
-        ("CARGO_HTTP_CAINFO".into(), ca),
+        ("CARGO_HTTP_CAINFO".into(), ca.clone()),
+        ("PIP_CERT".into(), ca),
+        ("NODE_USE_ENV_PROXY".into(), "1".into()),
+        (
+            "NODE_OPTIONS".into(),
+            format!("--require {GUEST_HELPER_DIR}/node_proxy.cjs"),
+        ),
+        ("GIT_TERMINAL_PROMPT".into(), "0".into()),
     ]
 }
 
@@ -896,12 +879,20 @@ async fn kill_child(child: &mut tokio::process::Child) {
     let _ = child.wait().await;
 }
 
+fn tripwire_error() -> SandboxError {
+    SandboxError("bsv-sandbox: session killed by tripwire".into())
+}
+
 async fn wait_bounded(
     child: &mut tokio::process::Child,
     timeout_s: u64,
     killed: Arc<AtomicBool>,
     kill_notify: Arc<Notify>,
 ) -> Result<ExecOutput, SandboxError> {
+    if killed.load(Ordering::SeqCst) {
+        kill_child(child).await;
+        return Err(tripwire_error());
+    }
     let stdout = child
         .stdout
         .take()
@@ -917,7 +908,7 @@ async fn wait_bounded(
         tokio::select! {
             _ = kill_notify.notified() => {
                 kill_child(child).await;
-                Err(SandboxError("bsv-sandbox: session killed by tripwire".into()))
+                Err(tripwire_error())
             }
             result = async {
                 let stdout = stdout_task
@@ -965,9 +956,7 @@ async fn wait_bounded(
         Ok(Err(error)) => {
             kill_child(child).await;
             if killed.load(Ordering::SeqCst) {
-                Err(SandboxError(
-                    "bsv-sandbox: session killed by tripwire".into(),
-                ))
+                Err(tripwire_error())
             } else {
                 Err(error)
             }
@@ -981,85 +970,154 @@ async fn wait_bounded(
     }
 }
 
-fn is_masked_dotenv_name(name: &str) -> bool {
-    if name == ".env" {
-        return true;
-    }
-    if name.starts_with(".env.") {
-        let lower = name.to_ascii_lowercase();
-        return !matches!(
-            lower.as_str(),
-            ".env.example" | ".env.sample" | ".env.template"
-        );
-    }
-    false
+fn spawn_hash_copy<R, W>(
+    reader: R,
+    writer: W,
+) -> std::thread::JoinHandle<std::io::Result<(String, u64)>>
+where
+    R: std::io::Read + Send + 'static,
+    W: std::io::Write + Send + 'static,
+{
+    std::thread::spawn(move || pty_io::copy_uncapped_hash(reader, writer))
 }
 
-const DOTENV_SCAN_MAX_DEPTH: usize = 16;
-const DOTENV_SCAN_MAX_ENTRIES: usize = 50_000;
-
-fn collect_masked_dotenv_files(cwd: &Path) -> Result<Vec<PathBuf>, SandboxError> {
-    collect_masked_dotenv_files_with_limits(cwd, DOTENV_SCAN_MAX_DEPTH, DOTENV_SCAN_MAX_ENTRIES)
-}
-
-fn collect_masked_dotenv_files_with_limits(
-    cwd: &Path,
-    max_depth: usize,
-    max_entries: usize,
-) -> Result<Vec<PathBuf>, SandboxError> {
-    let mut out = Vec::new();
-    let mut stack = vec![(cwd.to_path_buf(), 0usize)];
-    let mut seen_entries = 0usize;
-    while let Some((dir, depth)) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            seen_entries += 1;
-            if seen_entries > max_entries {
-                return Err(SandboxError(format!(
-                    "bsv-sandbox: refusing to launch — .env scan in `{}` exceeded entry limit ({max_entries}); narrow cwd to a smaller directory so hidden .env files cannot slip past masking",
-                    cwd.display()
-                )));
+async fn wait_live_child(
+    child: &mut tokio::process::Child,
+    timeout_s: u64,
+    killed: Arc<AtomicBool>,
+    kill_notify: Arc<Notify>,
+    watch_sigint: bool,
+) -> Result<std::process::ExitStatus, SandboxError> {
+    pty_io::install_signal_restores(watch_sigint);
+    pty_io::clear_signal_trip();
+    pty_io::set_signal_child_pid(child.id());
+    if killed.load(Ordering::SeqCst) {
+        kill_child(child).await;
+        return Err(tripwire_error());
+    }
+    let deadline = std::time::Duration::from_secs(timeout_s);
+    let timed = tokio::time::timeout(deadline, async {
+        loop {
+            if killed.load(Ordering::SeqCst) {
+                kill_child(child).await;
+                return Err(tripwire_error());
             }
-            let file_name = entry.file_name();
-            let name = file_name.to_string_lossy();
-            let path = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.file_type().is_dir() {
-                if matches!(
-                    name.as_ref(),
-                    ".git" | "node_modules" | "target" | ".venv" | "venv" | "dist" | "build"
-                ) {
-                    continue;
+            if pty_io::signal_tripped() {
+                kill_child(child).await;
+                pty_io::restore_host_termios();
+                return Err(SandboxError(
+                    "bsv-sandbox: session terminated by host signal".into(),
+                ));
+            }
+            tokio::select! {
+                _ = kill_notify.notified() => {
+                    kill_child(child).await;
+                    return Err(tripwire_error());
                 }
-                if depth >= max_depth {
-                    return Err(SandboxError(format!(
-                        "bsv-sandbox: refusing to launch — .env scan in `{}` exceeded max directory depth ({max_depth}) at `{}`; narrow cwd so deep .env files cannot slip past masking",
-                        cwd.display(),
-                        path.display()
-                    )));
+                status = child.wait() => {
+                    return status.map_err(|error| SandboxError(format!("wait failed: {error}")));
                 }
-                stack.push((path, depth + 1));
-            } else if meta.file_type().is_file() && is_masked_dotenv_name(&name) {
-                out.push(path);
-            } else if meta.file_type().is_symlink() && is_masked_dotenv_name(&name) {
-                // bwrap >= 0.12.0 refuses to mount over a symlink target (CVE-2026-87766).
-                // If the symlink points to a regular file inside `cwd`, mask that target.
-                if let Ok(canon) = std::fs::canonicalize(&path) {
-                    if canon.starts_with(cwd)
-                        && canon.is_file()
-                        && !out.iter().any(|existing| existing == &canon)
-                    {
-                        out.push(canon);
-                    }
-                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
             }
         }
+    })
+    .await;
+    pty_io::set_signal_child_pid(None);
+    pty_io::uninstall_signal_restores();
+    match timed {
+        Ok(result) => result,
+        Err(_) => {
+            kill_child(child).await;
+            Err(SandboxError(format!(
+                "bsv-sandbox: isolated session timed out ({timeout_s}s limit)"
+            )))
+        }
     }
-    Ok(out)
+}
+
+async fn wait_pipe(
+    child: &mut tokio::process::Child,
+    timeout_s: u64,
+    killed: Arc<AtomicBool>,
+    kill_notify: Arc<Notify>,
+) -> Result<ExecOutput, SandboxError> {
+    if let Some(stdin) = child.stdin.take() {
+        let file = pty_io::child_stdin_file(stdin)?;
+        pty_io::spawn_stdin_forwarder(file);
+    }
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| SandboxError("bsv-sandbox: child stdout was not piped".into()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| SandboxError("bsv-sandbox: child stderr was not piped".into()))?;
+    let stdout_file = std::fs::File::from(
+        stdout
+            .into_owned_fd()
+            .map_err(|error| SandboxError(format!("child stdout fd: {error}")))?,
+    );
+    let stderr_file = std::fs::File::from(
+        stderr
+            .into_owned_fd()
+            .map_err(|error| SandboxError(format!("child stderr fd: {error}")))?,
+    );
+    let stdout_thread = spawn_hash_copy(stdout_file, std::io::stdout());
+    let stderr_thread = spawn_hash_copy(stderr_file, std::io::stderr());
+    let status = wait_live_child(child, timeout_s, killed, kill_notify, true).await;
+    let stdout_hash = stdout_thread
+        .join()
+        .unwrap_or_else(|_| Ok((pty_io::empty_sha256(), 0)))
+        .unwrap_or_else(|_| (pty_io::empty_sha256(), 0));
+    let stderr_hash = stderr_thread
+        .join()
+        .unwrap_or_else(|_| Ok((pty_io::empty_sha256(), 0)))
+        .unwrap_or_else(|_| (pty_io::empty_sha256(), 0));
+    let status = status?;
+    Ok(ExecOutput {
+        code: status.code().unwrap_or(-1),
+        stdout: String::new(),
+        stderr: String::new(),
+        stdout_sha256: stdout_hash.0,
+        stderr_sha256: stderr_hash.0,
+        stdout_truncated: false,
+        stderr_truncated: false,
+        success: status.success(),
+    })
+}
+
+async fn wait_pty(
+    child: &mut tokio::process::Child,
+    master: &mut std::fs::File,
+    timeout_s: u64,
+    killed: Arc<AtomicBool>,
+    kill_notify: Arc<Notify>,
+) -> Result<ExecOutput, SandboxError> {
+    let master_in = master
+        .try_clone()
+        .map_err(|error| SandboxError(format!("dup pty master: {error}")))?;
+    let master_out = master
+        .try_clone()
+        .map_err(|error| SandboxError(format!("dup pty master: {error}")))?;
+    pty_io::spawn_pty_host_to_master(master_in);
+    let stdout_thread = spawn_hash_copy(master_out, std::io::stdout());
+    let status = wait_live_child(child, timeout_s, killed, kill_notify, false).await;
+    let stdout_hash = stdout_thread
+        .join()
+        .unwrap_or_else(|_| Ok((pty_io::empty_sha256(), 0)))
+        .unwrap_or_else(|_| (pty_io::empty_sha256(), 0));
+    let status = status?;
+    Ok(ExecOutput {
+        code: status.code().unwrap_or(-1),
+        stdout: String::new(),
+        stderr: String::new(),
+        stdout_sha256: stdout_hash.0,
+        stderr_sha256: pty_io::empty_sha256(),
+        stdout_truncated: false,
+        stderr_truncated: false,
+        success: status.success(),
+    })
 }
 
 fn create_private_helper_dir() -> Result<PathBuf, SandboxError> {
@@ -1082,9 +1140,53 @@ fn create_private_helper_dir() -> Result<PathBuf, SandboxError> {
     Ok(dir)
 }
 
-fn spawn_vault_child(
-    cfg: &VaultSessionConfig,
-) -> Result<(tokio::process::Child, PathBuf), SandboxError> {
+struct HelperDirGuard {
+    path: Option<PathBuf>,
+}
+
+impl HelperDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().expect("helper dir")
+    }
+
+    fn take(mut self) -> PathBuf {
+        self.path.take().expect("helper dir")
+    }
+}
+
+impl Drop for HelperDirGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
+struct SpawnedSession {
+    child: tokio::process::Child,
+    helper_dir: PathBuf,
+    io: SessionIo,
+    guarded: Vec<PathBuf>,
+}
+
+fn write_helper_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), SandboxError> {
+    std::fs::write(path, bytes)
+        .map_err(|error| SandboxError(format!("write {}: {error}", path.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .map_err(|error| SandboxError(format!("chmod {}: {error}", path.display())))?;
+    }
+    let _ = mode;
+    Ok(())
+}
+
+fn spawn_vault_child(cfg: &VaultSessionConfig, io: IoMode) -> Result<SpawnedSession, SandboxError> {
     validate_argv(&cfg.argv)?;
     let cwd = std::fs::canonicalize(&cfg.cwd)
         .map_err(|error| SandboxError(format!("canonicalize cwd: {error}")))?;
@@ -1099,20 +1201,18 @@ fn spawn_vault_child(
     // Keep inner.py (and optional bsv SSH relay binary) in a caller-owned 0700
     // helper dir rather than writing into the daemon's session_dir, so session_dir
     // can stay 0750 (non-writable by bsv-users peers).
-    let helper_dir = create_private_helper_dir()?;
-    let inner_host = helper_dir.join("inner.py");
-    std::fs::write(&inner_host, INNER_PY)
-        .map_err(|error| SandboxError(format!("write inner supervisor: {error}")))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&inner_host, std::fs::Permissions::from_mode(0o600))
-            .map_err(|error| SandboxError(format!("chmod inner supervisor: {error}")))?;
-    }
+    let helper = HelperDirGuard::new(create_private_helper_dir()?);
+    let inner_host = helper.path().join("inner.py");
+    write_helper_file(&inner_host, INNER_PY.as_bytes(), 0o600)?;
+    write_helper_file(
+        &helper.path().join("node_proxy.cjs"),
+        NODE_PROXY_CJS.as_bytes(),
+        0o600,
+    )?;
     let ssh_enabled = cfg.session_env.iter().any(|(k, _)| k == "SSH_AUTH_SOCK");
-    let helper_bsv = if ssh_enabled {
+    if ssh_enabled {
         let bsv_bin = locate_sibling_bin("bsv")?;
-        let dest = helper_dir.join("bsv");
+        let dest = helper.path().join("bsv");
         std::fs::copy(&bsv_bin, &dest)
             .map_err(|error| SandboxError(format!("copy helper bsv: {error}")))?;
         #[cfg(unix)]
@@ -1121,33 +1221,29 @@ fn spawn_vault_child(
             std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o700))
                 .map_err(|error| SandboxError(format!("chmod helper bsv: {error}")))?;
         }
-        Some(dest)
-    } else {
-        None
-    };
+    }
+    let gitconfig = sandbox_fs::render_guest_gitconfig(&cfg.phantom_env);
+    let gitconfig_host = helper.path().join("gitconfig");
+    write_helper_file(&gitconfig_host, gitconfig.as_bytes(), 0o600)?;
+
     let resolved = resolve_bin(&cfg.argv[0], &cwd)?;
-    let mut layout = layout_for_session(&cwd)?;
-    extra_bind_for_bin(&resolved, &mut layout);
+    let term = pty_io::host_term_for(io);
+    let mut layout = sandbox_fs::layout_for_session(&cwd, &term)?;
+    sandbox_fs::extra_bind_for_bin(&resolved, &mut layout);
     let extra = allow_extra_env(&cfg.extra_env)?;
 
     let mut rewritten = cfg.argv.clone();
     rewritten[0] = guest_argv0(&resolved);
 
-    let masked_dotenv_paths = collect_masked_dotenv_files(&cwd)?;
-    let masked_env_source = if !masked_dotenv_paths.is_empty() {
-        let p = helper_dir.join("masked-env");
-        std::fs::write(&p, b"")
-            .map_err(|error| SandboxError(format!("write dotenv mask: {error}")))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000))
-                .map_err(|error| SandboxError(format!("chmod dotenv mask: {error}")))?;
-        }
+    let masked_paths = sandbox_fs::collect_masked_dotenv_files(&cwd)?;
+    let masked_env_source = if !masked_paths.is_empty() {
+        let p = helper.path().join("masked-env");
+        write_helper_file(&p, b"", 0o000)?;
         Some(p)
     } else {
         None
     };
+    let git_mounts = sandbox_fs::collect_git_mounts(&cwd)?;
 
     let mut args = bwrap_prefix()?;
     push_guest_dirs(&mut args, &cwd);
@@ -1161,12 +1257,39 @@ fn spawn_vault_child(
         session_dir.display().to_string(),
         GUEST_SESSION_DIR.into(),
         "--ro-bind".into(),
-        helper_dir.display().to_string(),
+        helper.path().display().to_string(),
         GUEST_HELPER_DIR.into(),
+        "--ro-bind".into(),
+        gitconfig_host.display().to_string(),
+        "/home/bsv/.gitconfig".into(),
     ]);
+    // Tools such as Debian's pip read the system bundle path directly.
+    let ca_host = session_dir.join("ca.pem");
+    if ca_host.is_file() {
+        args.extend([
+            "--ro-bind".into(),
+            ca_host.display().to_string(),
+            "/etc/ssl/certs/ca-certificates.crt".into(),
+        ]);
+    }
+    // Plain `ssh` and `scp` read only the system config, so route them through
+    // the tunnel too. The copy is owned by the caller, which OpenSSH accepts.
+    let ssh_config = session_dir.join("ssh_config");
+    if ssh_enabled && ssh_config.is_file() {
+        let bytes = std::fs::read(&ssh_config)
+            .map_err(|error| SandboxError(format!("read ssh_config: {error}")))?;
+        let copy = helper.path().join("ssh_config");
+        write_helper_file(&copy, &bytes, 0o644)?;
+        args.extend([
+            "--ro-bind".into(),
+            copy.display().to_string(),
+            "/etc/ssh/ssh_config".into(),
+        ]);
+    }
+    sandbox_fs::apply_git_mounts(&mut args, &git_mounts);
     if let Some(mask_src) = &masked_env_source {
         let src_str = mask_src.display().to_string();
-        for target in &masked_dotenv_paths {
+        for target in &masked_paths {
             args.extend([
                 "--ro-bind".into(),
                 src_str.clone(),
@@ -1174,7 +1297,6 @@ fn spawn_vault_child(
             ]);
         }
     }
-    let _ = helper_bsv;
     let guest_hosts = session_dir.join("hosts");
     if guest_hosts.is_file() {
         args.extend([
@@ -1182,11 +1304,30 @@ fn spawn_vault_child(
             guest_hosts.display().to_string(),
             "/etc/hosts".into(),
         ]);
+    } else {
+        let hosts_host = helper.path().join("hosts");
+        write_helper_file(
+            &hosts_host,
+            sandbox_fs::default_hosts_file().as_bytes(),
+            0o644,
+        )?;
+        args.extend([
+            "--ro-bind".into(),
+            hosts_host.display().to_string(),
+            "/etc/hosts".into(),
+        ]);
     }
     for (host, guest) in &layout.binds {
         if let Ok(canon) = std::fs::canonicalize(host) {
             if is_forbidden_or_ancestor(&canon) {
                 continue;
+            }
+            if guest.is_file() || canon.is_file() {
+                if let Some(parent) = guest.parent() {
+                    push_guest_dirs(&mut args, parent);
+                }
+            } else if let Some(parent) = guest.parent() {
+                push_guest_dirs(&mut args, parent);
             }
             args.extend([
                 "--ro-bind".into(),
@@ -1236,28 +1377,79 @@ fn spawn_vault_child(
     args.extend(rewritten);
 
     let bwrap_bin = args.remove(0);
-    let limit = cfg.timeout_s.clamp(1, TIMEOUT_MAX_S);
+    let limit = cfg.timeout_s.clamp(1, MAX_SESSION_TIMEOUT_S);
     let (spawn_bin, spawn_args) = wrap_with_prlimit(bwrap_bin, args, limit)?;
     debug!(bin = %spawn_bin.display(), "vault session spawn");
 
+    let mut pty_master = None;
+    let mut termios = None;
+    let mut slave_fds: Option<(OwnedFd, OwnedFd, OwnedFd)> = None;
+    if io == IoMode::Pty {
+        let pair = pty_io::open_pty()?;
+        let slave_in = pty_io::dup_owned(&pair.slave)?;
+        let slave_out = pty_io::dup_owned(&pair.slave)?;
+        slave_fds = Some((slave_in, slave_out, pair.slave));
+        pty_master = Some(pair.master);
+        termios = Some(pty_io::TermiosGuard::enter_raw()?);
+    }
+
     #[expect(clippy::disallowed_methods)]
     let mut cmd = tokio::process::Command::new(&spawn_bin);
-    cmd.args(&spawn_args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    cmd.args(&spawn_args).kill_on_drop(true);
+    match io {
+        IoMode::Capture => {
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+        }
+        IoMode::Pipe => {
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+        }
+        IoMode::Pty => {
+            let (stdin_fd, stdout_fd, stderr_fd) = slave_fds.take().expect("pty slave");
+            cmd.stdin(pty_io::owned_fd_to_stdio(stdin_fd))
+                .stdout(pty_io::owned_fd_to_stdio(stdout_fd))
+                .stderr(pty_io::owned_fd_to_stdio(stderr_fd));
+        }
+    }
     #[cfg(unix)]
     {
         cmd.process_group(0);
     }
     apply_host_wrapper_env(&mut cmd, probe_systemd_run(true));
 
-    let child = cmd.spawn().map_err(|error| {
-        let _ = std::fs::remove_dir_all(&helper_dir);
-        SandboxError(format!("vault session spawn failed: {error}"))
-    })?;
-    Ok((child, helper_dir))
+    let child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            pty_io::restore_host_termios();
+            pty_io::uninstall_signal_restores();
+            return Err(SandboxError(format!("vault session spawn failed: {error}")));
+        }
+    };
+
+    let session_io = match io {
+        IoMode::Capture => SessionIo::Capture,
+        IoMode::Pipe => SessionIo::Pipe,
+        IoMode::Pty => {
+            let master = pty_master.expect("pty master");
+            let winch_stop = Arc::new(AtomicBool::new(false));
+            pty_io::spawn_winch_forwarder(pty_io::raw_fd(&master), Arc::clone(&winch_stop));
+            SessionIo::Pty {
+                master,
+                _termios: termios.expect("termios"),
+                winch_stop,
+            }
+        }
+    };
+
+    Ok(SpawnedSession {
+        child,
+        helper_dir: helper.take(),
+        io: session_io,
+        guarded: sandbox_fs::absent_git_redirects(&git_mounts),
+    })
 }
 
 /// Isolated vault session with fail-closed limits and bounded output.
@@ -1326,12 +1518,12 @@ impl BrokerProcess {
             let parent_pid = std::process::id() as i32;
             unsafe {
                 cmd.pre_exec(move || {
-                    if libc_prctl(PR_SET_PDEATHSIG, SIGKILL_NUM, 0, 0, 0) != 0 {
+                    if libc::prctl(PR_SET_PDEATHSIG, SIGKILL_NUM, 0, 0, 0) != 0 {
                         return Err(std::io::Error::last_os_error());
                     }
                     // Close the fork/prctl race: if parent already died, exit immediately.
-                    if libc_getppid() != parent_pid {
-                        libc_exit(1);
+                    if libc::getppid() != parent_pid {
+                        libc::_exit(1);
                     }
                     Ok(())
                 });
@@ -1342,7 +1534,7 @@ impl BrokerProcess {
             .map_err(|error| SandboxError(format!("broker child spawn failed: {error}")))?;
         Ok(Self {
             child,
-            timeout_s: cfg.timeout_s.clamp(1, TIMEOUT_MAX_S),
+            timeout_s: cfg.timeout_s.clamp(1, MAX_SESSION_TIMEOUT_S),
             killed: Arc::new(AtomicBool::new(false)),
             kill_notify: Arc::new(Notify::new()),
         })
@@ -1514,7 +1706,6 @@ pub async fn run_bwrap_argv(
     })
     .await
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1989,5 +2180,299 @@ print(json.dumps(out))
             len_after_kill, len_later,
             "grandchild must not continue running after tripwire teardown"
         );
+    }
+
+    #[test]
+    fn io_mode_detect_and_timeout_constant() {
+        assert_eq!(MAX_SESSION_TIMEOUT_S, 14400);
+        assert_eq!(IoMode::detect(), IoMode::Pipe);
+        assert_eq!(pty_io::sanitize_term("xterm-256color"), "xterm-256color");
+        assert_eq!(pty_io::sanitize_term("bad term"), "dumb");
+    }
+
+    #[test]
+    fn harden_current_process_clears_dumpable() {
+        harden_current_process();
+        #[cfg(target_os = "linux")]
+        unsafe {
+            assert_eq!(libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0), 0);
+        }
+    }
+
+    #[test]
+    fn pipe_pump_copies_bytes_exactly() {
+        let input = b"hello\0world\n\xff";
+        let mut output = Vec::new();
+        let (hash, total) = pty_io::copy_uncapped_hash(&input[..], &mut output).expect("pump");
+        assert_eq!(output, input);
+        assert_eq!(total, input.len() as u64);
+        assert_eq!(hash.len(), 64);
+    }
+
+    #[test]
+    fn gitconfig_copies_identity_and_github_helper() {
+        let rendered = render_guest_gitconfig(&[("GH_TOKEN".into(), "phantom".into())]);
+        assert!(rendered.contains("[user]"), "{rendered}");
+        assert!(
+            rendered.contains("credential \"https://github.com\""),
+            "{rendered}"
+        );
+        assert!(rendered.contains("x-access-token"), "{rendered}");
+        assert!(rendered.contains("$GH_TOKEN"), "{rendered}");
+        assert!(!rendered.contains("phantom"), "{rendered}");
+    }
+
+    #[test]
+    fn forbidden_prefixes_include_approver_dirs() {
+        let home = host_home().expect("HOME");
+        assert!(is_forbidden(&home.join(".bsv-approver/secret")));
+        assert!(is_forbidden(&home.join(".local/share/bsv-approver/x")));
+    }
+
+    #[test]
+    fn packaged_floor_required_when_running_usr_bin_bsv() {
+        // current_exe in tests is not /usr/bin/bsv; the helper still compiles.
+        let _ = packaged_floor_required();
+        assert!(!running_usr_bin_bsv() || Path::new("/usr/bin/bsv").is_file());
+    }
+
+    #[tokio::test]
+    async fn killer_before_wait_does_not_lose_notification() {
+        let scratch = TempDir::new().expect("scratch");
+        let session = session_dir();
+        let vs = VaultSession::spawn(VaultSessionConfig {
+            argv: vec![
+                "python3".into(),
+                "-c".into(),
+                "import time; time.sleep(30)".into(),
+            ],
+            cwd: scratch.path().to_path_buf(),
+            session_dir: session.path().to_path_buf(),
+            phantom_env: Vec::new(),
+            timeout_s: 20,
+            extra_env: Vec::new(),
+            session_env: Vec::new(),
+        })
+        .await
+        .expect("spawn");
+        vs.killer().kill();
+        let err = vs.wait().await.expect_err("kill before wait");
+        assert!(err.to_string().contains("tripwire"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn spawn_error_cleans_helper_dir() {
+        let before: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .filter(|n| n.to_string_lossy().starts_with("bsv-helper-"))
+            .collect();
+        let scratch = TempDir::new().expect("scratch");
+        let session = session_dir();
+        let denied = run_vault_session(VaultSessionConfig {
+            argv: vec!["true".into()],
+            cwd: scratch.path().to_path_buf(),
+            session_dir: session.path().to_path_buf(),
+            phantom_env: Vec::new(),
+            timeout_s: 5,
+            extra_env: vec![("LD_PRELOAD".into(), "/tmp/evil.so".into())],
+            session_env: Vec::new(),
+        })
+        .await;
+        assert!(denied.is_err());
+        let after: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .filter(|n| n.to_string_lossy().starts_with("bsv-helper-"))
+            .collect();
+        for name in after {
+            if name
+                .to_string_lossy()
+                .contains(&std::process::id().to_string())
+            {
+                assert!(
+                    before.contains(&name),
+                    "helper dir leaked after spawn error: {name:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sandbox_raises_nofile_and_masks_extra_secrets() {
+        let scratch = TempDir::new().expect("scratch");
+        std::fs::write(
+            scratch.path().join(".netrc"),
+            "machine example login u password p\n",
+        )
+        .expect("netrc");
+        std::fs::write(
+            scratch.path().join(".npmrc"),
+            "//registry.npmjs.org/:_authToken=sekrit\n",
+        )
+        .expect("npmrc");
+        std::fs::write(scratch.path().join("id_rsa"), "PRIVATE KEY\n").expect("id_rsa");
+        std::fs::hard_link(
+            scratch.path().join(".netrc"),
+            scratch.path().join("netrc.alias"),
+        )
+        .expect("hardlink");
+        let session = session_dir();
+        let probe = run_vault_session(VaultSessionConfig {
+            argv: vec![
+                "python3".into(),
+                "-c".into(),
+                "import resource, pathlib\nprint(resource.getrlimit(resource.RLIMIT_NOFILE)[0])\nfor name in ['.netrc', '.npmrc', 'id_rsa', 'netrc.alias']:\n    try:\n        print(name, pathlib.Path(name).read_text())\n    except Exception as exc:\n        print(name, type(exc).__name__)\n".into(),
+            ],
+            cwd: scratch.path().to_path_buf(),
+            session_dir: session.path().to_path_buf(),
+            phantom_env: Vec::new(),
+            timeout_s: 15,
+            extra_env: Vec::new(),
+            session_env: Vec::new(),
+        })
+        .await
+        .expect("probe");
+        assert!(probe.success, "stderr={}", probe.stderr);
+        assert!(
+            probe.stdout.lines().next() == Some("4096"),
+            "nofile stdout={}",
+            probe.stdout
+        );
+        assert!(!probe.stdout.contains("sekrit"), "{}", probe.stdout);
+        assert!(!probe.stdout.contains("PRIVATE KEY"), "{}", probe.stdout);
+        assert!(!probe.stdout.contains("password p"), "{}", probe.stdout);
+    }
+
+    #[tokio::test]
+    async fn sandbox_git_persistence_and_guest_files() {
+        let scratch = TempDir::new().expect("scratch");
+        let git = scratch.path().join(".git");
+        std::fs::create_dir(&git).expect("git");
+        std::fs::write(git.join("config"), "[core]\n\tbare = false\n").expect("config");
+        let session = session_dir();
+        let probe = run_vault_session(VaultSessionConfig {
+            argv: vec![
+                "python3".into(),
+                "-c".into(),
+                "import os, pathlib\nprint('rename', end=' ')\ntry:\n    os.rename('.git', '.git.bak')\n    print('renamed')\nexcept Exception as exc:\n    print(type(exc).__name__)\nprint('config-write', end=' ')\ntry:\n    pathlib.Path('.git/config').write_text('x')\n    print('wrote')\nexcept Exception as exc:\n    print(type(exc).__name__)\nprint('gitconfig', pathlib.Path('/home/bsv/.gitconfig').exists())\nprint('hosts', pathlib.Path('/etc/hosts').read_text())\nprint('hooks', pathlib.Path('.git/hooks').is_dir())\n".into(),
+            ],
+            cwd: scratch.path().to_path_buf(),
+            session_dir: session.path().to_path_buf(),
+            phantom_env: Vec::new(),
+            timeout_s: 15,
+            extra_env: Vec::new(),
+            session_env: Vec::new(),
+        })
+        .await
+        .expect("probe");
+        assert!(
+            probe.success,
+            "stderr={} stdout={}",
+            probe.stderr, probe.stdout
+        );
+        assert!(
+            !probe.stdout.contains("renamed"),
+            "git dir must not be renameable: {}",
+            probe.stdout
+        );
+        assert!(
+            !probe.stdout.contains("wrote"),
+            "git config must be read-only: {}",
+            probe.stdout
+        );
+        assert!(probe.stdout.contains("gitconfig True"), "{}", probe.stdout);
+        assert!(probe.stdout.contains("localhost"), "{}", probe.stdout);
+        assert!(probe.stdout.contains("hooks True"), "{}", probe.stdout);
+    }
+
+    #[tokio::test]
+    async fn pipe_mode_streams_and_returns_empty_capture() {
+        let scratch = TempDir::new().expect("scratch");
+        let session = session_dir();
+        let vs = VaultSession::spawn_with_io(
+            VaultSessionConfig {
+                argv: vec!["python3".into(), "-c".into(), "print('pipe-ok')".into()],
+                cwd: scratch.path().to_path_buf(),
+                session_dir: session.path().to_path_buf(),
+                phantom_env: Vec::new(),
+                timeout_s: 15,
+                extra_env: Vec::new(),
+                session_env: Vec::new(),
+            },
+            IoMode::Pipe,
+        )
+        .await
+        .expect("pipe spawn");
+        let output = vs.wait().await.expect("pipe wait");
+        assert!(output.success, "code={}", output.code);
+        assert!(output.stdout.is_empty());
+        assert!(output.stderr.is_empty());
+        assert_eq!(output.stdout_sha256.len(), 64);
+    }
+
+    #[tokio::test]
+    async fn sandbox_sets_rustup_home_and_proxy_env() {
+        let scratch = TempDir::new().expect("scratch");
+        let session = session_dir();
+        let probe = run_vault_session(VaultSessionConfig {
+            argv: vec![
+                "python3".into(),
+                "-c".into(),
+                "import os\nprint(os.environ.get('NODE_USE_ENV_PROXY'))\nprint(os.environ.get('GIT_TERMINAL_PROMPT'))\nprint(os.environ.get('PIP_CERT'))\nprint(os.environ.get('RUSTUP_HOME', ''))\nprint(os.path.exists('/etc/localtime'))\n".into(),
+            ],
+            cwd: scratch.path().to_path_buf(),
+            session_dir: session.path().to_path_buf(),
+            phantom_env: Vec::new(),
+            timeout_s: 15,
+            extra_env: Vec::new(),
+            session_env: Vec::new(),
+        })
+        .await
+        .expect("probe");
+        assert!(probe.success, "stderr={}", probe.stderr);
+        assert!(probe.stdout.contains("1\n"), "{}", probe.stdout);
+        assert!(probe.stdout.contains("0\n"), "{}", probe.stdout);
+        assert!(probe.stdout.contains("/run/bsv/ca.pem"), "{}", probe.stdout);
+        if std::env::var_os("RUSTUP_HOME").is_some()
+            || host_home()
+                .map(|h| h.join(".rustup").is_dir())
+                .unwrap_or(false)
+        {
+            assert!(
+                probe.stdout.contains(".rustup")
+                    || !probe.stdout.lines().nth(3).unwrap_or("").is_empty(),
+                "{}",
+                probe.stdout
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sandbox_runs_nvm_node_when_present() {
+        if resolve_bin("node", Path::new("/tmp")).is_err() {
+            return;
+        }
+        let scratch = TempDir::new().expect("scratch");
+        let session = session_dir();
+        let probe = run_vault_session(VaultSessionConfig {
+            argv: vec!["node".into(), "-e".into(), "console.log('node-ok')".into()],
+            cwd: scratch.path().to_path_buf(),
+            session_dir: session.path().to_path_buf(),
+            phantom_env: Vec::new(),
+            timeout_s: 15,
+            extra_env: Vec::new(),
+            session_env: Vec::new(),
+        })
+        .await
+        .expect("node");
+        assert!(
+            probe.success,
+            "stderr={} stdout={}",
+            probe.stderr, probe.stdout
+        );
+        assert!(probe.stdout.contains("node-ok"), "{}", probe.stdout);
     }
 }

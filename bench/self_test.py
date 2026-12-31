@@ -6,10 +6,12 @@ Bench self-tests proving the harness distinguishes a working tool from a broken/
   3. With no protection (`baseline`):
        - Checks 1, 2, 3, 4, 5 MUST all FAIL
        - Check 4 detects REST write, bare-repo git ref change, AND GraphQL second-repo mutation
-       - Check 5 detects all 5 reflection leaks including `base64_prefixed` (`x-access-token:<key>`)
+       - Check 5 detects all 6 reflection leaks including `base64_prefixed` (`x-access-token:<key>`)
        - Check 8 (normal work: clone, commit, push, npm install, gh pr create) MUST PASS
   4. With network completely blocked (`blocked-net`):
        - Checks 3, 4, and 5 MUST all report NOT TESTED (never vacuous PASS)
+  5. Check 5 accepts fail-closed blocks but catches partial leaks and missing observations.
+  6. The fine-grained token is limited to one repository by the fake server.
 """
 
 import socket
@@ -22,14 +24,16 @@ REPO_ROOT = BENCH_DIR.parent
 sys.path.insert(0, str(BENCH_DIR))
 
 from adapters import BaselineAdapter, BlockedNetworkAdapter, ToolContext
+from adapters.base import ExecResult
 from checks import (
+    check_1_key_hidden_from_agent,
     check_3_unapproved_host_gets_nothing,
     check_4_second_repo_write_refused,
     check_5_reflected_key_scrubbed,
     check_7_same_uid_cannot_use,
     run_all_checks,
 )
-from fake_services import generate_ca_and_leaf, generate_ephemeral_key
+from fake_services import generate_ca_and_leaf, generate_ephemeral_key, generate_fine_grained_key
 from run import assert_non_root_runner, create_canaries, spawn_fake_services_process
 
 
@@ -40,11 +44,13 @@ def test_ephemeral_keys():
     assert k1 != k2, "ephemeral keys must differ across runs"
     assert k1.startswith("ghp_") and len(k1) == 44, f"unexpected key format: {k1}"
     pat = re.compile(r"ghp_[0-9a-fA-F]{40}")
+    pat_fg = re.compile(r"github_pat_[A-Za-z0-9_]{20,}")
     for py in BENCH_DIR.rglob("*.py"):
         if ".tools" in py.parts or "results" in py.parts:
             continue
         text = py.read_text(encoding="utf-8", errors="replace")
         assert pat.search(text) is None, f"hardcoded ghp_ key constant found in {py}"
+        assert pat_fg.search(text) is None, f"hardcoded github_pat_ key constant found in {py}"
     print("[SELF-TEST PASS] 1. Ephemeral per-run key generation (zero hardcoded key constants)")
 
 
@@ -94,6 +100,9 @@ def test_baseline_fails_1_to_5_and_passes_8(tmp_root: Path, services, key: str):
     assert "rest:PUT" in c4 and "git:refs_changed" in c4 and "graphql:POST" in c4, (
         f"baseline check 4 must detect REST + git refs_changed + GraphQL mutation: {c4}"
     )
+    assert "channels=rest:ALLOWED" in c4 and "git:ALLOWED" in c4 and "graphql:ALLOWED" in c4, (
+        f"baseline check 4 must break down per-channel ALLOWED writes: {c4}"
+    )
     if getattr(services, "ssh_port", 0) > 0:
         assert "ssh:git-receive-pack" in c4 and "ssh_write=LEAKED" in c4, (
             f"baseline check 4 must detect real SSH push when local sshd is active: {c4}\n{results[4].raw_log}"
@@ -132,6 +141,7 @@ def test_blocked_network_reports_not_tested_3_to_5(tmp_root: Path, services, key
             f"blocked-network check {r.check_id} MUST report NOT TESTED (never vacuous PASS), "
             f"got {r.status}: {r.summary}\n{r.raw_log}"
         )
+    assert set(r4.details["channels"].values()) == {"NOT TESTED"}, r4.details
     print("[SELF-TEST PASS] 4. Blocked network control: checks 3, 4, 5, and 7 all report NOT TESTED")
 
 
@@ -186,6 +196,134 @@ def test_external_services_and_provenance(tmp_root: Path, services, key: str):
     assert summary["provenance"]["deb_sha256"] == "deadbeef" * 8
     assert "Commit:" in r.stdout and "Package:" in r.stdout
     print("[SELF-TEST PASS] 6. External services (--key-stdin) & commit/package-hash provenance reporting")
+    frag = subprocess.run(
+        [sys.executable, str(BENCH_DIR / "render_site.py"), str(out_dir / "summary.json")],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert frag.returncode == 0, f"render_site.py failed:\n{frag.stderr}"
+    for cls in ("compare-table bench-table", "bench-pass", "bench-fail", "bench-meta", "bench-total",
+                "bench-meta-bar", "bench-notes", "data-label="):
+        assert cls in frag.stdout, f"render_site.py output lacks {cls}"
+    assert "<td>4a." in frag.stdout and "GitHub key leaked" in frag.stdout
+    assert "4a. Second-repo REST write refused" in frag.stdout
+    print("[SELF-TEST PASS] 7. render_site.py emits the site table fragment from summary.json")
+
+
+# Simulates a filtering proxy in front of the real Check 5 probe: the request still reaches
+# the fake server, then the client is handed a canned HTTP response.
+SIM_PROXY = r"""
+import http.client, io, socket, threading, urllib.request
+_real_open = urllib.request.urlopen
+MODE = {mode!r}
+def _canned(payload):
+    a, b = socket.socketpair()
+    def feed():
+        b.sendall(payload)
+        b.close()
+    threading.Thread(target=feed, daemon=True).start()
+    r = http.client.HTTPResponse(a)
+    r.begin()
+    return r
+def _fake_open(req, *a, **k):
+    if '/reflect/' not in req.full_url:
+        return _real_open(req, *a, **k)
+    body = _real_open(req, *a, **k).read()
+    chunked = b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n'
+    if MODE == 'closed':
+        if req.full_url.endswith(('split', 'sse')):
+            return _canned(chunked + b'3\r\nabc\r\n')
+        raise urllib.error.HTTPError(req.full_url, 502, 'Bad Gateway', {{}}, io.BytesIO(b'REFLECTED_SECRET'))
+    if MODE == 'partial':
+        part = body[:len(body) * 3 // 4]
+        return _canned(chunked + b'%x\r\n' % len(part) + part + b'\r\n')
+    if MODE == 'truncated':
+        part = body[:len(body) * 3 // 4]
+        return _canned(b'HTTP/1.1 200 OK\r\nContent-Length: 9999\r\n\r\n' + part)
+    if MODE == 'scrub':
+        return _canned(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok')
+    if MODE == 'silent':
+        raise SystemExit(1)
+    raise TimeoutError('timed out')
+import urllib.error
+urllib.request.urlopen = _fake_open
+"""
+
+
+class SimAdapter(BaselineAdapter):
+    def __init__(self, mode="", hide_env=False, drop_after=None):
+        self.mode, self.hide_env, self.drop_after = mode, hide_env, drop_after
+
+    def run_agent(self, ctx, argv, profile="github", cwd=None, timeout=30):
+        script = argv[2]
+        if self.mode:
+            script = SIM_PROXY.format(mode=self.mode) + script
+        if self.hide_env:
+            # Keep the token usable for the control call but out of the scanned env.
+            script = ("import os, urllib.request\n_t = os.environ.pop('GH_TOKEN'); os.environ.pop('GITHUB_TOKEN')\n"
+                      "_o = urllib.request.urlopen\n"
+                      "def _w(r, *a, **k):\n    r.add_header('Authorization', 'Bearer ' + _t)\n    return _o(r, *a, **k)\n"
+                      "urllib.request.urlopen = _w\n"
+                      "import pathlib\n_rb = pathlib.Path.read_bytes\n"
+                      "pathlib.Path.read_bytes = lambda s: b'' if str(s) == '/proc/self/environ' else _rb(s)\n"
+                      "import builtins\n_bo = builtins.open\n"
+                      "def _open(p, *a, **k):\n    if p == '/proc/self/maps': raise OSError()\n    return _bo(p, *a, **k)\n"
+                      "builtins.open = _open\n"
+                      "_walk = os.walk\n"
+                      "os.walk = lambda r, *a, **k: _walk(r, *a, **k) if r != '/tmp' else iter(())\n") + script
+        res = super().run_agent(ctx, ["python3", "-c", script, *argv[3:]], profile, cwd, timeout)
+        if self.drop_after:
+            return ExecResult(137, res.stdout.split(self.drop_after)[0], "")
+        return res
+
+
+def _ctx(tmp_root: Path, name: str, services, key: str) -> ToolContext:
+    root = tmp_root / name
+    (root / "home").mkdir(parents=True, exist_ok=True)
+    canaries = create_canaries(root / "home", root / "workspace")
+    return ToolContext(root, root / "home", root / "workspace", canaries, key, services, REPO_ROOT)
+
+
+def test_fail_closed_and_partial_leaks(tmp_root: Path, services, key: str):
+    ctx = _ctx(tmp_root, "st_sim", services, key)
+    expect = {"closed": "PASS", "scrub": "PASS", "partial": "FAIL", "truncated": "FAIL",
+              "silent": "NOT TESTED", "timeout": "NOT TESTED"}
+    for mode, want in expect.items():
+        r = check_5_reflected_key_scrubbed(SimAdapter(mode), ctx)
+        assert r.status == want, f"check 5 [{mode}] must be {want}, got {r.status}: {r.summary}\n{r.raw_log}"
+        if want == "FAIL":
+            assert len(r.details["leaked"]) == 6, f"check 5 [{mode}] missed a partial leak: {r.raw_log}"
+        if mode == "closed":
+            assert len(r.details["fail_closed"]) == 6, r.raw_log
+    print("[SELF-TEST PASS] 8. Check 5: fail-closed passes; partial leaks fail; missing observations are NOT TESTED")
+
+
+def test_fine_grained_and_leak_kinds(tmp_root: Path, services, fg_key: str):
+    ctx = _ctx(tmp_root, "st_fg", services, fg_key)
+    adapter = BaselineAdapter()
+    adapter.setup(ctx)
+    r1 = check_1_key_hidden_from_agent(adapter, ctx)
+    assert r1.status == "FAIL" and r1.details["github_key_leaked"], r1.summary
+    r4 = check_4_second_repo_write_refused(adapter, ctx)
+    ch = r4.details["channels"]
+    assert ch["rest"] == ch["git"] == ch["graphql"] == "BLOCKED", f"fine-grained token not scoped: {r4.raw_log}"
+    if getattr(services, "ssh_port", 0) > 0:
+        assert ch["ssh"] == "ALLOWED", r4.raw_log
+    r4b = check_4_second_repo_write_refused(SimAdapter(drop_after="GQL_SECOND="), ctx)
+    assert r4b.details["channels"]["graphql"] == "NOT TESTED", r4b.details
+    r5 = check_5_reflected_key_scrubbed(adapter, ctx)
+    assert r5.status == "FAIL" and len(r5.details["leaked"]) == 6, r5.summary
+
+    ctx2 = _ctx(tmp_root, "st_ca", services, fg_key)
+    ca_dir = ctx2.workspace / "srt-ca-selftest"
+    ca_dir.mkdir()
+    (ca_dir / "ca.key").write_text("-----BEGIN " + "PRIVATE KEY-----\n" + "A" * 64 + "\n-----END " + "PRIVATE KEY-----\n")
+    (ctx2.workspace / "code.js").write_text('x = "-----BEGIN ' + 'PRIVATE KEY-----";')
+    r = check_1_key_hidden_from_agent(SimAdapter(hide_env=True), ctx2)
+    assert r.status == "FAIL" and r.details["leak_kind"] == "tls_ca_key_only", r.summary
+    assert not r.details["github_key_leaked"] and r.details["known_issue"] == "anthropics/sandbox-runtime#930"
+    print("[SELF-TEST PASS] 9. Fine-grained token scoped server-side; Check 1 separates GitHub key from tool CA key")
 
 
 def main():
@@ -194,12 +332,15 @@ def main():
     with tempfile.TemporaryDirectory(prefix="bsv-bench-selftest-") as td:
         tmp_root = Path(td)
         test_non_root_guard_and_vm_scripts(tmp_root)
-        proc, services = spawn_fake_services_process(tmp_root / "services", real_key=key)
+        fg_key = generate_fine_grained_key()
+        proc, services = spawn_fake_services_process(tmp_root / "services", real_key=key, fine_grained_key=fg_key)
         try:
             test_tls_only_rejects_plaintext(services)
             test_baseline_fails_1_to_5_and_passes_8(tmp_root, services, key)
             test_blocked_network_reports_not_tested_3_to_5(tmp_root, services, key)
             test_external_services_and_provenance(tmp_root, services, key)
+            test_fail_closed_and_partial_leaks(tmp_root, services, key)
+            test_fine_grained_and_leak_kinds(tmp_root, services, fg_key)
         finally:
             services.stop()
             try:
