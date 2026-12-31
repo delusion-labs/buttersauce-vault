@@ -2211,8 +2211,51 @@ print(json.dumps(out))
 
     #[test]
     fn gitconfig_copies_identity_and_github_helper() {
+        struct RestoreEnv {
+            vars: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        }
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                for (key, value) in &self.vars {
+                    match value {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+
+        const TEST_NAME: &str = "bsv-gitconfig-identity-test";
+        const TEST_EMAIL: &str = "bsv-gitconfig-identity@example.invalid";
+
+        let dir = TempDir::new().expect("gitconfig home");
+        let gitconfig = dir.path().join(".gitconfig");
+        std::fs::write(
+            &gitconfig,
+            format!("[user]\n\tname = {TEST_NAME}\n\temail = {TEST_EMAIL}\n"),
+        )
+        .expect("write gitconfig");
+
+        let _restore = RestoreEnv {
+            vars: [
+                "HOME",
+                "GIT_CONFIG_GLOBAL",
+                "GIT_AUTHOR_NAME",
+                "GIT_AUTHOR_EMAIL",
+            ]
+            .into_iter()
+            .map(|key| (key, std::env::var_os(key)))
+            .collect(),
+        };
+        std::env::set_var("HOME", dir.path());
+        std::env::set_var("GIT_CONFIG_GLOBAL", &gitconfig);
+        std::env::remove_var("GIT_AUTHOR_NAME");
+        std::env::remove_var("GIT_AUTHOR_EMAIL");
+
         let rendered = render_guest_gitconfig(&[("GH_TOKEN".into(), "phantom".into())]);
         assert!(rendered.contains("[user]"), "{rendered}");
+        assert!(rendered.contains(TEST_NAME), "{rendered}");
+        assert!(rendered.contains(TEST_EMAIL), "{rendered}");
         assert!(
             rendered.contains("credential \"https://github.com\""),
             "{rendered}"
