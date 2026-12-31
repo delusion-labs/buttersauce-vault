@@ -38,12 +38,26 @@ candidate only in documentation and tests. The scripts are in `scripts/repro/`.
   that it renders and keeps running. *(`desktop-smoke.sh` under Xvfb.)*
 - [ ] Test separate X11 and Wayland graphical sessions as `dev1`. Check for CSP
   errors and verify tray Open, Lock Vault, Run Drill, and Quit actions.
-- [ ] Exercise unlock and lock over the daemon socket, tripwire notification,
+  *(NEEDS_HUMAN_CHECK. Published v1.0.1 desktop `.deb` rendered on X11 and
+  Wayland; process-log CSP greps found no matches. On X11 the tray menu showed
+  Open, Lock Vault, Run Drill, and Quit. Tray Open restored the hidden window,
+  tray Lock showed Locked, tray Run Drill produced a tripwire badge, and tray
+  Quit closed the window and removed the tray icon. Headless Weston showed the
+  Wayland window but no tray, so Wayland tray actions still need a real
+  desktop session. Evidence:
+  `~/bsv-launch-evidence/vault-v1.0.1/field-checks/item1-*`.)*
+- [x] Exercise unlock and lock over the daemon socket, tripwire notification,
   and opt-in approval, denial, and unanswered timeout. A timeout must deny.
-  *(Covered by the desktop integration tests against a real daemon; not yet
-  exercised by hand in a graphical session.)*
-- [ ] Run the drill and confirm the pass/kill/receipt result and complete hash
+  *(PASS on the published v1.0.1 packages. Socket lock/unlock, CLI lock/unlock,
+  tripwire desktop notification, approval allow, denial, and unanswered timeout
+  all completed. Timeout returned `DENIED_POLICY`. Evidence:
+  `~/bsv-launch-evidence/vault-v1.0.1/field-checks/item2-*`.)*
+- [x] Run the drill and confirm the pass/kill/receipt result and complete hash
   fit inside the card in Graphite, Light, and High Contrast themes.
+  *(PASS. The product themes are Obsidian, Light, and High Contrast. Each
+  screenshot shows `PASS — tripwire killed the session`, the receipt number,
+  and the full hash inside the card. Evidence:
+  `~/bsv-launch-evidence/vault-v1.0.1/field-checks/item3-theme-*`.)*
 
 ## Adversarial proxy and sandbox checks
 
@@ -72,14 +86,29 @@ no prohibited destination receives a phantom or real secret.
 
 - [ ] Over 48–72 hours, use authorized test accounts for `gh` operations and
   `git push` over the SSH profile.
+  *(Still open. A 12-minute drill soak on the published v1.0.1 packages is not
+  a substitute: 132 drills passed, RSS rose from 71128 KiB to 71528 KiB, and
+  `bsv audit --verify` reported `audit chain ok rows=1380`. Evidence:
+  `~/bsv-launch-evidence/vault-v1.0.1/field-checks/item4-short-soak.log` and
+  `item4-audit-verify-after-soak.log`.)*
 - [x] With a real GitHub App installed across two throwaway repositories, import
   the App scoped to repo A only (`bsv import-github-app --repo <owner>/<repo-a>`)
   and verify that a live `POST /graphql` mutation against repo B fails (confirming
   GitHub enforces installation-token scope on GraphQL; local mocks cannot prove this).
   *(Verified 2026-12-29 on a v1.0.0 build against real `github.com`/`api.github.com`: `gh repo view`, HTTPS `git clone`/`git push` via HTTP Basic Auth, and `gh pr create` passed on `bsv-proof-a`; REST `PUT`, `git push`, GraphQL query, and GraphQL `createRef` mutation failed on `bsv-proof-b` even though the installation granted both repos. Not repeated on v1.0.1.)*
-- [ ] Exercise real LLM streaming/SSE calls, watching chunked transfers,
+- [x] Exercise real LLM streaming/SSE calls, watching chunked transfers,
   timeouts, scrubbing, and credential handling.
-  *(A mock SSE endpoint passed in `adversarial.py`; no real provider was called.)*
+  *(PASS on the published v1.0.1 packages, using the Gemini and OpenRouter
+  keys from the Buttersauce hive EnvironmentFile. The hive Key Vault list
+  was empty. Inside the llm sandbox the process held phantoms, not the real
+  keys. Gemini `streamGenerateContent?alt=sse` returned HTTP 200
+  `text/event-stream` with `Transfer-Encoding: chunked` and 7 SSE events
+  across 13 chunks from 0.607s to 1.060s. OpenRouter
+  `google/gemma-4-26b-a4b-it:free` returned HTTP 200 SSE with `pong`.
+  A request with no credential header returned 403. `bsv run --timeout 3`
+  killed a 20-second sleep at 3.222s. Response bodies, run output, and
+  `bsv audit` contained neither real key. Evidence:
+  `~/bsv-launch-evidence/vault-v1.0.1/field-checks/item5-*`.)*
 - [x] Exercise npm, pip, and cargo workflows under the package profile; verify
   credentials are not exposed and TLS CA environment settings work.
   *(`live.py` against the public registries, including 30 MiB of npm metadata.)*
