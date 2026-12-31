@@ -39,6 +39,9 @@ jobs:
           fi
       - name: Verify headless .deb package
         run: |
+          # The release build is offline, but cargo metadata still resolves
+          # lockfile crates that Linux never downloaded, such as anstyle-wincon.
+          cargo fetch --locked
           BSV_DEB_TEST_BUILD=1 \
           BSV_LICENSE_ISSUER_PUBKEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
             bash packaging/deb/build-deb.sh
