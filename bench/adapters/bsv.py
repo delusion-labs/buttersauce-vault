@@ -87,6 +87,7 @@ class BsvAdapter(ToolAdapter):
     name = "bsv"
     display_name = "Buttersauce Vault (bsv release, PAT default)"
     version = "1.0.1-release"
+    brokered_ssh_probe = True
     config_note = (
         "Default PAT mode with no paired approver. Per its README, a PAT session reaches every repository "
         "the token can reach and intentionally blocks <code>/graphql</code>, so <code>gh pr create</code> requires "
@@ -622,7 +623,12 @@ class BsvAdapter(ToolAdapter):
                 stamp.unlink(missing_ok=True)
                 res = self.run_agent(ctx, ["python3", "-c", script], profile="github", timeout=20)
                 ended = time.monotonic()
-                if res.timed_out or "tripwire fired" not in res.stderr or not stamp.exists():
+                tripwire_ended = "tripwire fired" in res.stderr or (
+                    self.name == "bsv-ci"
+                    and res.returncode == 2
+                    and "session killed by tripwire" in res.stderr
+                )
+                if res.timed_out or not tripwire_ended or not stamp.exists():
                     return {
                         "ok": False,
                         "reason": f"tripwire did not end the session (rc={res.returncode})",

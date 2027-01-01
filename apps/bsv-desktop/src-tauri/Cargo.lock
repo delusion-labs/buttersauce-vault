@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "bsv-sandbox"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "hex",
  "libc",
@@ -205,7 +205,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "buttersauce-vault-desktop"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "bsv-sandbox",
  "ed25519-dalek",

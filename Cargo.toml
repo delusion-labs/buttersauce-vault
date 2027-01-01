@@ -14,7 +14,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "1.0.1"
+version = "1.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 authors = ["Delusion Labs"]
@@ -59,3 +59,4 @@ ed25519-dalek = "3"
 ring = "0.17"
 ssh-key = { version = "0.7.1", features = ["ed25519", "encryption", "std", "alloc"] }
 toml = "1.2"
+flate2 = "1"

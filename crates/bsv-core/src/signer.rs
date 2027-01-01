@@ -124,6 +124,10 @@ impl ApproverKey {
         Ok(key)
     }
 
+    pub fn seed_bytes(&self) -> &[u8; 32] {
+        &self.seed
+    }
+
     pub fn pubkey_hex(&self) -> String {
         hex::encode(
             SigningKey::from_bytes(&self.seed)

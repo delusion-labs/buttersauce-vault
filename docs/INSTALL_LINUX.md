@@ -30,7 +30,7 @@ A systemd user session is required for packaged `bsv drill` and other user-sessi
 
 ```bash
 sudo apt-get update
-sudo apt-get install ./buttersauce-vault_1.0.1_amd64.deb
+sudo apt-get install ./buttersauce-vault_1.1.0_amd64.deb
 ```
 
 What the package configures:
@@ -91,10 +91,12 @@ Paired-device approval uses `bsv-approver`. Read [`docs/APPROVALS.md`](APPROVALS
 On a graphical Linux desktop session (matching version required):
 
 ```bash
-sudo apt-get install ./buttersauce-vault-desktop_1.0.1_amd64.deb
+sudo apt-get install ./buttersauce-vault-desktop_1.1.0_amd64.deb
 ```
 
 See [apps/bsv-desktop/README.md](../apps/bsv-desktop/README.md) for desktop workflows and security boundaries.
+
+On Debian 13 GNOME, StatusNotifier/AppIndicator tray icons stay hidden until `gnome-shell-extension-appindicator` is installed and enabled (`sudo apt install gnome-shell-extension-appindicator` and `gnome-extensions enable appindicatorsupport@rgcjonas.gmail.com`). KDE Plasma, Xfce 4.16+, Cinnamon, MATE, and LXQt show the tray without that extra package.
 
 ---
 
@@ -120,7 +122,7 @@ The package copies that profile only when AppArmor restricts unprivileged user n
 
 ## Upgrade & Uninstall
 
-Install the newer packages over the old ones with `sudo apt install ./buttersauce-vault_1.0.1_amd64.deb` (add the matching desktop package if you use it). Credentials, backups, the audit chain, approvers and licenses carry over.
+Install the newer packages over the old ones with `sudo apt install ./buttersauce-vault_1.1.0_amd64.deb` (add the matching desktop package if you use it). Credentials, backups, the audit chain, approvers and licenses carry over.
 
 Changes to expect when upgrading from 1.0.0:
 

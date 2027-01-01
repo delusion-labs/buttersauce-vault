@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{oneshot, Mutex, Semaphore};
 use zeroize::Zeroizing;
@@ -19,7 +20,8 @@ use crate::ipc::{read_frame, write_frame};
 use crate::license::{self, LicenseFile};
 use crate::mock::{spawn_mock, MockRoute};
 use crate::paths::{
-    audit_path, bsv_home, daemon_sock_path, ensure_home, ensure_runtime, runtime_dir, vault_path,
+    audit_path, bsv_home, daemon_sock_path, ensure_home, ensure_runtime, license_path, runtime_dir,
+    vault_path,
 };
 use crate::peer::{peer_allowed, peer_cred, set_allow_uids, PeerCred};
 use crate::profiles::Profile;
@@ -46,6 +48,13 @@ struct LiveSession {
     token: Zeroizing<String>,
     deadline: Instant,
     started: StartedSession,
+    ci: Option<CiLiveSession>,
+}
+
+struct CiLiveSession {
+    runtime: Arc<crate::ci_guard::CiRuntime>,
+    repo_before: crate::ci_guard::RepoState,
+    credentials: Vec<crate::ci_guard::CredentialDecision>,
 }
 
 impl LiveSession {
@@ -199,19 +208,27 @@ impl DaemonState {
     fn reap(&mut self) {
         self.expire_if_needed();
         let now = Instant::now();
-        let done: Vec<(String, &str)> = self
-            .sessions
-            .iter()
-            .filter_map(|(id, s)| {
-                if now >= s.deadline {
-                    Some((id.clone(), "expired"))
-                } else if !s.started.guard.owner.alive() {
-                    Some((id.clone(), "owner-exited"))
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let mut done: Vec<(String, &str)> = Vec::new();
+        for (id, session) in self.sessions.iter_mut() {
+            if !session.started.guard.owner.alive() {
+                done.push((id.clone(), "owner-exited"));
+                continue;
+            }
+            if now < session.deadline {
+                continue;
+            }
+            // CI proofs are written by CiEnd after the child exits. Keep the
+            // live lease until that receipt is recorded; only trip the session.
+            if let Some(ci) = &session.ci {
+                ci.runtime.revoke("lease-expired");
+                session
+                    .started
+                    .tripwire_hit
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                continue;
+            }
+            done.push((id.clone(), "expired"));
+        }
         for (id, reason) in done {
             self.close_session(&id, reason);
         }
@@ -442,7 +459,7 @@ async fn handle_conn(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>) -> 
         }
     }
     let result = match approved {
-        Some(scope) => op_run_start(Arc::clone(&state), &req, cred, Some(scope)).await,
+        Some(scope) => op_run_start(Arc::clone(&state), &req, cred, Some(scope), None).await,
         None => handle_op(Arc::clone(&state), &req, cred).await,
     };
     drain_closing(&state).await;
@@ -797,7 +814,12 @@ async fn handle_op(state: Arc<Mutex<DaemonState>>, req: &Request, cred: PeerCred
         "ApprovalSubmit" => op_approval_submit(state, req, uid).await,
         "ApprovalList" => op_approval_list(state, uid).await,
         "ApprovalDecide" => op_approval_decide(state, req, uid).await,
-        "RunStart" => op_run_start(state, req, cred, None).await,
+        "RunStart" => op_run_start(state, req, cred, None, None).await,
+        "CiPreflight" => op_ci_preflight(state, uid).await,
+        "CiRunStart" => op_ci_run_start(state, req, cred).await,
+        "CiRevoke" => op_ci_revoke(state, req, cred).await,
+        "CiEnd" => op_ci_end(state, req, cred).await,
+        "CiProofPubkey" => op_ci_proof_pubkey(state).await,
         "RunKill" | "RunEnd" => op_run_end(state, req, cred).await,
         other => Err(BsvError::msg(format!("unknown op {other}"))),
     }
@@ -1238,10 +1260,19 @@ fn policy_violation(home: &Path, error: BsvError) -> BsvError {
     error
 }
 
-fn plan_run(guard: &mut DaemonState, req: &Request) -> Result<RunPlan> {
-    let profiles = Profile::parse_set(need(req, "profile")?)?;
+fn plan_run(
+    guard: &mut DaemonState,
+    req: &Request,
+    ci_lease: Option<&crate::ci_guard::JobLease>,
+) -> Result<RunPlan> {
+    let mut profiles = Profile::parse_set(need(req, "profile")?)?;
+    let mut allow = list_field(req, "allow");
+    if let Some(lease) = ci_lease {
+        let policy = crate::profiles::Policy::for_ci(lease)?;
+        profiles = policy.profiles.clone();
+        allow = lease.allowed_hosts.clone();
+    }
     let profile_name = Profile::set_name(&profiles);
-    let allow = list_field(req, "allow");
     let mut allow_ssh_host = list_field(req, "allow_ssh_host");
     let argv0 = str_field(req, "argv0").unwrap_or("cmd").to_string();
     let mut ssh_key = str_field(req, "ssh_key").map(str::to_string);
@@ -1281,7 +1312,11 @@ fn plan_run(guard: &mut DaemonState, req: &Request) -> Result<RunPlan> {
             "DENIED_POLICY: org policy is present but not active",
         ));
     }
-    let mut policy = crate::profiles::Policy::for_profiles(&profiles, &allow)?;
+    let mut policy = if let Some(lease) = ci_lease {
+        crate::profiles::Policy::for_ci(lease)?
+    } else {
+        crate::profiles::Policy::for_profiles(&profiles, &allow)?
+    };
     if let Some(org) = &org {
         policy = crate::policy::narrow_http_policy(policy, org);
     }
@@ -1356,7 +1391,11 @@ fn plan_run(guard: &mut DaemonState, req: &Request) -> Result<RunPlan> {
         check_profiles.retain(|p| *p != Profile::Github);
     }
     secrets.retain(|s| s.kind != "github_app");
-    let chosen = crate::session::select_secrets(&check_profiles, &secrets)?;
+    let chosen = if ci_lease.is_some() {
+        crate::session::select_secrets_for_ci(&check_profiles, &secrets)?
+    } else {
+        crate::session::select_secrets(&check_profiles, &secrets)?
+    };
 
     if profiles.contains(&Profile::Ssh) && allow_ssh_host.is_empty() {
         allow_ssh_host = crate::session::default_ssh_hosts(&secrets, ssh_key.as_deref())?;
@@ -1483,7 +1522,7 @@ async fn request_approval(
         if guard.approvals.len() >= 128 {
             return Err(BsvError::msg("DENIED_POLICY: too many pending approvals"));
         }
-        let plan = plan_run(&mut guard, req)?;
+        let plan = plan_run(&mut guard, req, None)?;
         let vault_id = Vault::vault_id(&vault_path(&guard.home))?;
         let challenge =
             guard
@@ -2248,11 +2287,16 @@ async fn op_run_start(
     req: &Request,
     cred: PeerCred,
     approved: Option<ApprovalScope>,
+    mut ci: Option<CiLiveSession>,
 ) -> Result<Value> {
     let owner = Owner::new(cred.uid, cred.pid)
         .ok_or_else(|| BsvError::msg("DENIED_PEER: cannot identify the calling process"))?;
     let mut guard = state.lock().await;
-    let plan = plan_run(&mut guard, req)?;
+    let plan = plan_run(
+        &mut guard,
+        req,
+        ci.as_ref().map(|session| &session.runtime.lease),
+    )?;
     if guard.sessions.len() >= MAX_SESSIONS {
         return Err(BsvError::msg("BUSY: too many active sessions"));
     }
@@ -2266,13 +2310,24 @@ async fn op_run_start(
         }
         // The drill holds only a decoy and reaches only in-process mocks.
         None if drill => {}
+        // CI leases carry their own externally signed exact-command approval.
+        None if ci.is_some() => {}
         None => require_paired_approval_if_enrolled(&mut guard, req, cred.uid, &plan.scope, false)?,
     }
 
     let mut secrets = plan.secrets;
-    let mut github_repo_scope = None;
+    let mut github_repo_scope = ci
+        .as_ref()
+        .and_then(|session| crate::ci_guard::validate_repo(&session.runtime.lease.repo).ok());
     let mut github_app_refresh = None;
     if let Some((_, app)) = plan.github_app {
+        if let Some(ci) = &ci {
+            if !app.repo.eq_ignore_ascii_case(&ci.runtime.lease.repo) {
+                return Err(BsvError::msg(
+                    "DENIED_POLICY: GitHub App scope does not match the CI lease repository",
+                ));
+            }
+        }
         let origins_for_mint = guard.origins.clone();
         let (repo_owner, repo_name) = crate::github_app::validate_owner_repo(&app.repo)?;
         let epoch = guard.epoch;
@@ -2327,8 +2382,20 @@ async fn op_run_start(
         org_policy: guard.org_policy.clone(),
         github_repo_scope,
         github_app_refresh,
+        ci_runtime: ci.as_ref().map(|session| Arc::clone(&session.runtime)),
     })
     .await?;
+    if let Some(ci) = &mut ci {
+        ci.credentials = started
+            .phantom_env
+            .keys()
+            .map(|name| crate::ci_guard::CredentialDecision {
+                name: name.clone(),
+                scope: "session".into(),
+                outcome: "PHANTOM".into(),
+            })
+            .collect();
+    }
     let token = Zeroizing::new(crate::phantom::random_token_hex(32));
     let body = json!({
         "session_id": started.session_id,
@@ -2347,6 +2414,7 @@ async fn op_run_start(
             token,
             deadline: Instant::now() + Duration::from_secs(plan.timeout_s),
             started,
+            ci,
         },
     );
     record(
@@ -2382,6 +2450,334 @@ async fn op_run_end(
     drain_closing(&state).await;
     let _ = emit_audit_checkpoint(&state.lock().await.home);
     Ok(json!({ "ended": true, "tripwire": tripwire }))
+}
+
+async fn op_ci_preflight(state: Arc<Mutex<DaemonState>>, uid: u32) -> Result<Value> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let guard = state.lock().await;
+    let sock = daemon_sock_path()?;
+    let metadata = std::fs::metadata(&sock)?;
+    let mode = metadata.permissions().mode() & 0o777;
+    let daemon_uid = unsafe { libc::geteuid() };
+    if daemon_uid == uid {
+        return Err(BsvError::msg(
+            "DENIED_POLICY: CI Guard requires a separate daemon UID",
+        ));
+    }
+    if mode != 0o660 {
+        return Err(BsvError::msg(format!(
+            "DENIED_POLICY: daemon socket mode is {mode:o}, expected 660"
+        )));
+    }
+    Ok(json!({
+        "daemon_uid": daemon_uid,
+        "runner_uid": uid,
+        "socket": sock,
+        "socket_mode": format!("{mode:o}"),
+        "home": guard.home
+    }))
+}
+
+async fn op_ci_run_start(
+    state: Arc<Mutex<DaemonState>>,
+    req: &Request,
+    cred: PeerCred,
+) -> Result<Value> {
+    let lease_raw = need(req, "lease")?;
+    let lease = crate::ci_guard::JobLease::parse(lease_raw)?;
+    let home = state.lock().await.home.clone();
+    let approvers = approver::load_approvers(&home)?;
+    lease.verify_approval(&approvers)?;
+
+    let entitlement_raw = match req.body.get("entitlement").and_then(Value::as_str) {
+        Some(raw) => raw.to_string(),
+        None => {
+            let home = state.lock().await.home.clone();
+            std::fs::read_to_string(license_path(&home)).map_err(|_| {
+                BsvError::msg("CI Guard entitlement missing; install a signed CI Guard license")
+            })?
+        }
+    };
+    let entitlement: LicenseFile = serde_json::from_str(&entitlement_raw)
+        .map_err(|error| BsvError::msg(format!("invalid CI entitlement JSON: {error}")))?;
+    crate::ci_guard::verify_ci_entitlement(&entitlement, &license::trusted_issuer_key()?)?;
+
+    let argv = req
+        .body
+        .get("argv")
+        .and_then(Value::as_array)
+        .ok_or_else(|| BsvError::msg("CI command argv required"))?
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| BsvError::msg("CI command argv entries must be strings"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if crate::ci_guard::command_sha256(&argv)? != lease.command_sha256 {
+        return Err(BsvError::msg(
+            "DENIED_POLICY: CI command hash does not match exact argv",
+        ));
+    }
+    let argv0 = argv
+        .first()
+        .cloned()
+        .ok_or_else(|| BsvError::msg("CI command argv is empty"))?;
+    let agent_hash = need(req, "agent_config_sha256")?;
+    if !agent_hash.eq_ignore_ascii_case(&lease.agent_config_sha256) {
+        return Err(BsvError::msg(
+            "DENIED_POLICY: agent/config hash changed before launch",
+        ));
+    }
+    let repo_before: crate::ci_guard::RepoState = serde_json::from_value(
+        req.body
+            .get("repo_state_before")
+            .cloned()
+            .ok_or_else(|| BsvError::msg("repo_state_before required"))?,
+    )?;
+    let runtime = Arc::new(crate::ci_guard::CiRuntime::new(lease.clone())?);
+    let remaining = (lease.expires_at - crate::ci_guard::now_ts()).max(1) as u64;
+    let mut body = req.body.clone();
+    // Policy is taken from the verified lease via Policy::for_ci. Do not feed
+    // lease hosts through profile=github + --allow, which can only narrow.
+    body["profile"] = json!("github");
+    body["allow"] = json!([]);
+    body["argv0"] = json!(argv0);
+    body["timeout_s"] = json!(lease.max_duration_secs.min(remaining));
+    body["require_approval"] = json!(false);
+    body["allow_ssh_host"] = json!([]);
+    let run_req = Request {
+        v: req.v,
+        id: req.id.clone(),
+        op: "RunStart".into(),
+        body,
+    };
+    let watcher_state = Arc::clone(&state);
+    let result = op_run_start(
+        state,
+        &run_req,
+        cred,
+        None,
+        Some(CiLiveSession {
+            runtime,
+            repo_before,
+            credentials: Vec::new(),
+        }),
+    )
+    .await?;
+    if let Some(session_id) = result.get("session_id").and_then(Value::as_str) {
+        spawn_ci_expiry_watcher(
+            watcher_state,
+            session_id.to_string(),
+            lease.expires_at,
+            lease.max_duration_secs,
+        );
+    }
+    Ok(result)
+}
+
+fn spawn_ci_expiry_watcher(
+    state: Arc<Mutex<DaemonState>>,
+    session_id: String,
+    expires_at: i64,
+    max_duration_secs: u64,
+) {
+    let started = Instant::now();
+    tokio::spawn(async move {
+        loop {
+            let wall_expired = crate::ci_guard::now_ts() >= expires_at;
+            let duration_expired = started.elapsed() >= Duration::from_secs(max_duration_secs);
+            if wall_expired || duration_expired {
+                let mut guard = state.lock().await;
+                let home = guard.home.clone();
+                let Some(session) = guard.sessions.get_mut(&session_id) else {
+                    break;
+                };
+                let Some(ci) = &session.ci else {
+                    break;
+                };
+                ci.runtime.revoke("lease-expired");
+                session
+                    .started
+                    .tripwire_hit
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let requests = ci.runtime.requests_consumed();
+                drop(guard);
+                let _ = Audit::open(&audit_path(&home)).and_then(|audit| {
+                    audit.append(
+                        "ci_revoke",
+                        &json!({ "reason": "lease-expired", "requests": requests }),
+                    )
+                });
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+}
+
+async fn op_ci_revoke(
+    state: Arc<Mutex<DaemonState>>,
+    req: &Request,
+    cred: PeerCred,
+) -> Result<Value> {
+    let session_id = need(req, "session_id")?;
+    let reason = need(req, "reason")?;
+    let guard = state.lock().await;
+    let session = guard
+        .sessions
+        .get(session_id)
+        .ok_or_else(|| BsvError::msg("CI session not found"))?;
+    if !session.owned_by(&cred, &req.body) {
+        return Err(BsvError::msg(
+            "DENIED_PEER: session belongs to another process",
+        ));
+    }
+    let ci = session
+        .ci
+        .as_ref()
+        .ok_or_else(|| BsvError::msg("session is not a CI Guard lease"))?;
+    ci.runtime.revoke(reason);
+    session
+        .started
+        .tripwire_hit
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let audit = Audit::open(&audit_path(&guard.home))?;
+    let row = audit.append(
+        "ci_revoke",
+        &json!({ "reason": reason, "requests": ci.runtime.requests_consumed() }),
+    )?;
+    Ok(json!({
+        "revoked": true,
+        "reason": reason,
+        "audit_seq": row.seq,
+        "audit_hash": row.entry_hash
+    }))
+}
+
+async fn op_ci_proof_pubkey(state: Arc<Mutex<DaemonState>>) -> Result<Value> {
+    let guard = state.lock().await;
+    let key = license::load_or_create_audit_signer(&guard.home)?;
+    Ok(json!({
+        "pubkey": hex::encode(key.verifying_key().to_bytes()),
+        "domain": "bsv-ci-proof-v1"
+    }))
+}
+
+async fn op_ci_end(state: Arc<Mutex<DaemonState>>, req: &Request, cred: PeerCred) -> Result<Value> {
+    let session_id = need(req, "session_id")?;
+    let exit_code = req
+        .body
+        .get("exit_code")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| BsvError::msg("exit_code required"))?
+        .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    let repo_after: crate::ci_guard::RepoState = serde_json::from_value(
+        req.body
+            .get("repo_state_after")
+            .cloned()
+            .ok_or_else(|| BsvError::msg("repo_state_after required"))?,
+    )?;
+    let changed_files: Vec<String> = serde_json::from_value(
+        req.body
+            .get("changed_files")
+            .cloned()
+            .unwrap_or_else(|| json!([])),
+    )?;
+    let workflow_violation = req
+        .body
+        .get("workflow_violation")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let kill_latency_ms = req.body.get("kill_latency_ms").and_then(Value::as_u64);
+    let kill_latency_us = req.body.get("kill_latency_us").and_then(Value::as_u64);
+
+    let mut guard = state.lock().await;
+    let session = guard
+        .sessions
+        .remove(session_id)
+        .ok_or_else(|| BsvError::msg("CI session not found"))?;
+    if !session.owned_by(&cred, &req.body) {
+        guard.sessions.insert(session_id.to_string(), session);
+        return Err(BsvError::msg(
+            "DENIED_PEER: session belongs to another process",
+        ));
+    }
+    let ci = session
+        .ci
+        .ok_or_else(|| BsvError::msg("session is not a CI Guard lease"))?;
+    let tripwire = session
+        .started
+        .tripwire_hit
+        .load(std::sync::atomic::Ordering::SeqCst);
+    session.started.cancel();
+    guard.closing.push(session.started);
+    let decisions = ci.runtime.decisions_snapshot();
+    let mut touched_hosts = decisions
+        .iter()
+        .map(|decision| decision.host.clone())
+        .collect::<Vec<_>>();
+    touched_hosts.sort();
+    touched_hosts.dedup();
+    let touched_methods_paths = decisions
+        .iter()
+        .map(|decision| format!("{} {}", decision.method, decision.path))
+        .collect::<Vec<_>>();
+    let audit = Audit::open(&audit_path(&guard.home))?;
+    let audit_row = audit.append(
+        "ci_receipt",
+        &json!({
+            "decision": if tripwire { "deny" } else { "allow" },
+            "requests": ci.runtime.requests_consumed()
+        }),
+    )?;
+    let signing = license::load_or_create_audit_signer(&guard.home)?;
+    let approval_sha256 = hex::encode(Sha256::digest(
+        ci.runtime.lease.approval.signature_ed25519.as_bytes(),
+    ));
+    let key_fingerprint = hex::encode(Sha256::digest(ci.runtime.lease.approval.key_id.as_bytes()));
+    let now = crate::ci_guard::now_ts();
+    let payload = crate::ci_guard::ProofPayload {
+        domain: "bsv-ci-proof-v1".into(),
+        schema_version: crate::ci_guard::CI_PROOF_SCHEMA_VERSION,
+        receipt_id: uuid::Uuid::new_v4().to_string(),
+        policy_version: ci.runtime.lease.policy_version.clone(),
+        lease_id: ci.runtime.lease.lease_id.clone(),
+        lease_sha256: ci.runtime.lease_sha256.clone(),
+        approval_key_fingerprint: key_fingerprint,
+        approval_sha256,
+        repo: ci.runtime.lease.repo.clone(),
+        branch: ci.runtime.lease.branch.clone(),
+        job_id: ci.runtime.lease.job_id.clone(),
+        command_sha256: ci.runtime.lease.command_sha256.clone(),
+        agent_config_sha256: ci.runtime.lease.agent_config_sha256.clone(),
+        repo_state_before: ci.repo_before,
+        repo_state_after: repo_after,
+        decisions,
+        credentials: ci.credentials,
+        touched_hosts,
+        touched_methods_paths,
+        changed_files,
+        workflow_violation,
+        requests_consumed: ci.runtime.requests_consumed(),
+        usd_cents_consumed: ci.runtime.usd_cents_consumed(),
+        tripwire,
+        revocation_reason: ci.runtime.revocation_reason(),
+        child_exit_code: exit_code,
+        kill_latency_us,
+        kill_latency_ms,
+        started_at: ci.runtime.started_at,
+        ended_at: now,
+        audit_seq: audit_row.seq,
+        audit_hash: audit_row.entry_hash,
+    };
+    let proof = crate::ci_guard::sign_proof(payload, &signing)?;
+    drop(guard);
+    drain_closing(&state).await;
+    let _ = emit_audit_checkpoint(&state.lock().await.home);
+    Ok(serde_json::to_value(proof)?)
 }
 
 fn reload_org_and_siem(state: &mut DaemonState) -> Result<()> {

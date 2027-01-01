@@ -40,6 +40,8 @@ fn known_kind(kind: &str) -> bool {
             | "restore"
             | "session_start"
             | "session_end"
+            | "ci_receipt"
+            | "ci_revoke"
     )
 }
 

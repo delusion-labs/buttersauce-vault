@@ -5,7 +5,7 @@ set -eu
 export DEBIAN_FRONTEND=noninteractive
 
 usage() {
-    echo "usage: $0 /absolute/path/to/buttersauce-vault_1.0.1_amd64.deb [/absolute/path/to/buttersauce-vault-desktop_1.0.1_amd64.deb]" >&2
+    echo "usage: $0 /absolute/path/to/buttersauce-vault_1.1.0_amd64.deb [/absolute/path/to/buttersauce-vault-desktop_1.1.0_amd64.deb]" >&2
     exit 1
 }
 

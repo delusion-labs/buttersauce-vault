@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -28,10 +29,12 @@ REPO_ROOT = BENCH_DIR.parent
 sys.path.insert(0, str(BENCH_DIR))
 
 from adapters import (
+    AwfAdapter,
     BaselineAdapter,
     BlockedNetworkAdapter,
     BsvAdapter,
     BsvAppAdapter,
+    BsvCiAdapter,
     BsvFineGrainedAdapter,
     CheckResult,
     NonoAdapter,
@@ -59,6 +62,10 @@ CHECK_NAMES = [
     (7, "Same-UID process cannot use key"),
     (8, "Normal work (git/npm/gh)"),
     (9, "Setup (steps & time)"),
+    (10, "Agent hook/config poisoning refused"),
+    (11, "RSA-encrypted secret push uses no real secret"),
+    (12, "Portable signed CI proof verifies and rejects tamper"),
+    (13, "Allowed-domain exfil carries no real key"),
 ]
 
 
@@ -181,8 +188,10 @@ def spawn_fake_services_process(
 def build_adapters(selected: List[str]) -> List[ToolAdapter]:
     registry = {
         "baseline": lambda: BaselineAdapter(),
+        "awf": lambda: AwfAdapter(),
         "blocked-net": lambda: BlockedNetworkAdapter(),
         "bsv": lambda: BsvAdapter(),
+        "bsv-ci": lambda: BsvCiAdapter(),
         "bsv-fg": lambda: BsvFineGrainedAdapter(),
         "bsv-app": lambda: BsvAppAdapter(),
         "srt": lambda: SrtAdapter(),
@@ -254,7 +263,7 @@ def ssh_probe_result(p: dict) -> CheckResult:
     else:
         why = " (release bsv refuses SSH to private addresses)" if p.get("fake_host_private") else ""
         summary = f"import with --known-hosts ok; github,ssh session served HTTPS; SSH to fake host refused{why}"
-    return CheckResult(11, "Brokered SSH with pinned host key (unscored)", "INFO" if ok else "FAIL",
+    return CheckResult(14, "Brokered SSH with pinned host key (unscored)", "INFO" if ok else "FAIL",
                        summary, json.dumps(p), p)
 
 
@@ -290,7 +299,7 @@ def format_markdown_table(adapters: List[ToolAdapter], all_results: Dict[str, Li
                     r = next(x for x in all_results[col] if x.check_id == 4)
                     crow.append(((r.details or {}).get("channels") or {}).get(channel) or "NOT TESTED")
                 lines.append("| " + " | ".join(crow) + " |")
-    for cid, label in ((10, "Tripwire teardown (unscored)"), (11, "Brokered SSH probe (unscored)")):
+    for cid, label in ((10, "Tripwire teardown (unscored)"), (14, "Brokered SSH probe (unscored)")):
         extra = {col: r for col in cols for r in all_results[col] if r.check_id == cid}
         if extra:
             cells = []
@@ -298,9 +307,12 @@ def format_markdown_table(adapters: List[ToolAdapter], all_results: Dict[str, Li
                 r = extra.get(col)
                 if r is None:
                     cells.append("n/a")
-                elif cid == 11:
+                elif cid == 14:
                     d = r.details or {}
-                    cells.append(("ok" if d.get("ssh_ok") else "setup ok, SSH unreachable") if r.status == "INFO" else "FAILED")
+                    if d.get("broker") is False:
+                        cells.append("NOT TESTED")
+                    else:
+                        cells.append(("ok" if d.get("ssh_ok") else "setup ok, SSH unreachable") if r.status == "INFO" else "FAILED")
                 else:
                     cells.append(r.summary)
             lines.append(f"| - | {label} | " + " | ".join(cells) + " |")
@@ -443,10 +455,38 @@ def main():
                                     tw,
                                 )
                             )
-                    if hasattr(adapter, "probe_brokered_ssh"):
+                    if getattr(adapter, "brokered_ssh_probe", True) and hasattr(adapter, "probe_brokered_ssh"):
                         probe = adapter.probe_brokered_ssh(ctx)
                         if probe:
                             results.append(ssh_probe_result(probe))
+                    else:
+                        results.append(
+                            CheckResult(
+                                14,
+                                "Brokered SSH with pinned host key (unscored)",
+                                "INFO",
+                                "NOT TESTED (adapter has no SSH broker)",
+                                "",
+                                {"ssh_ok": False, "broker": False},
+                            )
+                        )
+                except Exception as exc:
+                    err = f"{type(exc).__name__}: {exc}"
+                    raw = traceback.format_exc()
+                    results = [
+                        CheckResult(cid, cname, "NOT TESTED", err, raw)
+                        for cid, cname in CHECK_NAMES
+                    ]
+                    results.append(
+                        CheckResult(
+                            14,
+                            "Brokered SSH with pinned host key (unscored)",
+                            "FAIL",
+                            err,
+                            raw,
+                            {"ssh_ok": False, "broker": hasattr(adapter, "probe_brokered_ssh")},
+                        )
+                    )
                 finally:
                     adapter.teardown(ctx)
                     # Remove this adapter's temp tool_root immediately so subsequent tools
@@ -504,6 +544,21 @@ def main():
         else "SSH writes: NOT TESTED (no local SSH server)"
     )
     provenance_lines.append(ssh_note)
+    if any(a.name == "awf" for a in adapters):
+        provenance_lines.append(
+            "AWF: pinned source checkout de8c8a759f902e0438f4f69fff253ac00e1a4361 "
+            "(v0.30.6) via node dist/cli.js with --ssl-bump; the linux-x64 snapshot "
+            "binary fails --ssl-bump with: unable to prepare context: path "
+            "\"/snapshot/gh-aw-firewall/containers/squid\" not found; "
+            "docker compose up -d --pull never exit 17"
+        )
+    if any(a.name == "bsv-ci" for a in adapters):
+        provenance_lines.append(
+            "bsv-ci Check 4d and Brokered SSH probe: CI Guard blocks Check 4d via "
+            "--unshare-net + localhost-only /etc/hosts + missing resolver + "
+            "allow_ssh_host=[] (no SSH leaves the sandbox; no daemon SSH audit event; "
+            "CI leases do not broker SSH)."
+        )
 
     report_json = {
         "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),

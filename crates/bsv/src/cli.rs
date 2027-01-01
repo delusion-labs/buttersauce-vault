@@ -246,6 +246,74 @@ pub enum Commands {
         #[arg(long, default_value_t = 60)]
         ttl: u64,
     },
+    /// Run a signed CI Guard lease
+    Ci {
+        #[command(subcommand)]
+        command: CiCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CiCmd {
+    Preflight,
+    Pubkey,
+    SignLease {
+        #[arg(long)]
+        lease: String,
+        #[arg(long = "key-file")]
+        key_file: String,
+        #[arg(long)]
+        out: String,
+    },
+    InitPolicy {
+        #[arg(long, value_enum)]
+        preset: crate::ci::CiPolicyPreset,
+        #[arg(long)]
+        out: String,
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        branch: String,
+        #[arg(long = "job-id")]
+        job_id: String,
+        #[arg(long = "approval-key-id")]
+        approval_key_id: String,
+        #[arg(long = "agent-config")]
+        agent_config: String,
+        #[arg(long, default_value_t = 900)]
+        max_duration_secs: u64,
+        #[arg(long, default_value_t = 1000)]
+        max_requests: u64,
+        #[arg(long, default_value_t = 100)]
+        max_usd_cents: u64,
+        #[arg(last = true, required = true)]
+        cmd: Vec<String>,
+    },
+    Run {
+        #[arg(long)]
+        lease: String,
+        #[arg(long)]
+        entitlement: Option<String>,
+        #[arg(long = "proof-out")]
+        proof_out: String,
+        #[arg(long = "github-app")]
+        github_app: Option<String>,
+        #[arg(last = true, required = true)]
+        cmd: Vec<String>,
+    },
+    VerifyProof {
+        file: String,
+        #[arg(long)]
+        pubkey: String,
+        #[arg(long = "expect-repo")]
+        expect_repo: Option<String>,
+        #[arg(long = "expect-policy")]
+        expect_policy: Option<String>,
+        #[arg(long = "expect-command-sha256")]
+        expect_command_sha256: Option<String>,
+        #[arg(long = "expect-lease-sha256")]
+        expect_lease_sha256: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -524,6 +592,71 @@ pub async fn dispatch(cli: Cli) -> Result<i32> {
             )
             .await
         }
+        Commands::Ci { command } => match command {
+            CiCmd::Preflight => crate::ci::preflight().await,
+            CiCmd::Pubkey => crate::ci::pubkey().await,
+            CiCmd::SignLease {
+                lease,
+                key_file,
+                out,
+            } => crate::ci::sign_lease(&lease, &key_file, &out),
+            CiCmd::InitPolicy {
+                preset,
+                out,
+                repo,
+                branch,
+                job_id,
+                approval_key_id,
+                agent_config,
+                max_duration_secs,
+                max_requests,
+                max_usd_cents,
+                cmd,
+            } => crate::ci::init_policy(crate::ci::CiPolicyOptions {
+                preset,
+                out,
+                repo,
+                branch,
+                job_id,
+                approval_key_id,
+                agent_config,
+                max_duration_secs,
+                max_requests,
+                max_usd_cents,
+                argv: cmd,
+            }),
+            CiCmd::Run {
+                lease,
+                entitlement,
+                proof_out,
+                github_app,
+                cmd,
+            } => {
+                crate::ci::run(crate::ci::CiRunOptions {
+                    lease_path: lease,
+                    entitlement_path: entitlement,
+                    proof_out,
+                    github_app,
+                    argv: cmd,
+                })
+                .await
+            }
+            CiCmd::VerifyProof {
+                file,
+                pubkey,
+                expect_repo,
+                expect_policy,
+                expect_command_sha256,
+                expect_lease_sha256,
+            } => Ok(crate::ci::verify(
+                &file,
+                &pubkey,
+                expect_repo.as_deref(),
+                expect_policy.as_deref(),
+                expect_command_sha256.as_deref(),
+                expect_lease_sha256.as_deref(),
+            )),
+        },
     }
 }
 

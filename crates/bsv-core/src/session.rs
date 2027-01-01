@@ -87,6 +87,7 @@ pub struct SessionStart<'a> {
     pub org_policy: Option<crate::policy::OrgPolicy>,
     pub github_repo_scope: Option<(String, String)>,
     pub github_app_refresh: Option<GithubAppRefresh>,
+    pub ci_runtime: Option<Arc<crate::ci_guard::CiRuntime>>,
 }
 
 /// Removes a half-built session directory if startup fails.
@@ -154,6 +155,24 @@ pub fn select_secrets(
     Ok(chosen)
 }
 
+/// CI sessions always need a GitHub credential. LLM keys are included when
+/// present so a multi-host lease can inject them on their bound hosts, but a
+/// missing LLM key does not block a GitHub-only vault.
+pub fn select_secrets_for_ci(
+    profiles: &[Profile],
+    secrets: &[UnlockedSecret],
+) -> Result<Vec<UnlockedSecret>> {
+    let mut chosen = select_secrets(&[Profile::Github], secrets)?;
+    if profiles.contains(&Profile::Llm) {
+        let mut llm_secrets = secrets.to_vec();
+        llm_secrets.retain(|s| binding::profile_for_kind(effective_kind(s)) == Some(Profile::Llm));
+        if !llm_secrets.is_empty() {
+            chosen.extend(select_secrets(&[Profile::Llm], &llm_secrets)?);
+        }
+    }
+    Ok(chosen)
+}
+
 /// Hosts a `--profile ssh` session uses when none are given: the hosts
 /// recorded on the selected keys.
 pub fn default_ssh_hosts(secrets: &[UnlockedSecret], ssh_key: Option<&str>) -> Result<Vec<String>> {
@@ -190,10 +209,15 @@ pub async fn start_proxy_session(cfg: SessionStart<'_>) -> Result<StartedSession
         org_policy,
         github_repo_scope,
         mut github_app_refresh,
+        ci_runtime,
     } = cfg;
     ca::install_crypto_provider();
 
-    let mut http_secrets = select_secrets(profiles, &secrets)?;
+    let mut http_secrets = if ci_runtime.is_some() {
+        select_secrets_for_ci(profiles, &secrets)?
+    } else {
+        select_secrets(profiles, &secrets)?
+    };
     for secret in &mut http_secrets {
         secret.phantom = crate::phantom::phantom_for(&secret.value);
         if secret.kind == "github" {
@@ -203,7 +227,11 @@ pub async fn start_proxy_session(cfg: SessionStart<'_>) -> Result<StartedSession
         }
     }
     let phantom_env = inject_env(&http_secrets);
-    let mut policy = Policy::for_profiles(profiles, allow)?;
+    let mut policy = if let Some(runtime) = &ci_runtime {
+        Policy::for_ci(&runtime.lease)?
+    } else {
+        Policy::for_profiles(profiles, allow)?
+    };
     if let Some((owner, repo)) = github_repo_scope {
         policy = policy.with_github_repo_scope(owner, repo);
     }
@@ -317,6 +345,7 @@ pub async fn start_proxy_session(cfg: SessionStart<'_>) -> Result<StartedSession
         binary: argv0.to_string(),
         events: Some(tx),
         org_policy,
+        ci_runtime,
     });
     tasks.push(tokio::spawn(async move {
         let _ = serve_unix(listener, state).await;
@@ -509,6 +538,7 @@ mod tests {
             org_policy: None,
             github_repo_scope: None,
             github_app_refresh: None,
+            ci_runtime: None,
         })
         .await
         .expect("session");

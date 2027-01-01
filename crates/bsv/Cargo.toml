@@ -23,11 +23,14 @@ broker = ["bsv-sandbox/broker"]
 bsv-core = { workspace = true }
 bsv-sandbox = { workspace = true }
 clap = { workspace = true }
+ed25519-dalek = { workspace = true }
+hex = { workspace = true }
 rpassword = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+uuid = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]

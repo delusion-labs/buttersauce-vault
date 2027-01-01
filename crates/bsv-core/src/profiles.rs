@@ -92,6 +92,31 @@ pub struct Policy {
 }
 
 impl Policy {
+    pub fn for_ci(lease: &crate::ci_guard::JobLease) -> Result<Self> {
+        let mut profiles = vec![Profile::Github];
+        let mut hosts = Vec::new();
+        for raw in &lease.allowed_hosts {
+            let host = normalize_host(raw);
+            if is_llm_host(&host) && !profiles.contains(&Profile::Llm) {
+                profiles.push(Profile::Llm);
+            }
+            if is_pkg_host(&host) && !profiles.contains(&Profile::Pkg) {
+                profiles.push(Profile::Pkg);
+            }
+            hosts.push(HostRule {
+                inject: is_github_inject_host(&host) || is_llm_host(&host),
+                host,
+            });
+        }
+        Ok(Self {
+            profile: Profile::Github,
+            profiles,
+            hosts,
+            extra_hosts: lease.allowed_hosts.clone(),
+            github_repo_scope: Some(crate::ci_guard::validate_repo(&lease.repo)?),
+        })
+    }
+
     pub fn for_profile(profile: Profile, extra: &[String]) -> Self {
         let mut hosts = match profile {
             Profile::Github => vec![
@@ -375,6 +400,32 @@ fn method_allowed_in(profile: Profile, method: &str) -> bool {
     }
 }
 
+fn is_github_inject_host(host: &str) -> bool {
+    matches!(host, "api.github.com" | "github.com" | "uploads.github.com")
+}
+
+fn is_llm_host(host: &str) -> bool {
+    matches!(
+        host,
+        "api.openai.com"
+            | "api.anthropic.com"
+            | "generativelanguage.googleapis.com"
+            | "openrouter.ai"
+    )
+}
+
+fn is_pkg_host(host: &str) -> bool {
+    matches!(
+        host,
+        "registry.npmjs.org"
+            | "registry.yarnpkg.com"
+            | "pypi.org"
+            | "files.pythonhosted.org"
+            | "crates.io"
+            | "static.crates.io"
+    )
+}
+
 pub fn normalize_host(host: &str) -> String {
     host.split(':')
         .next()
@@ -631,5 +682,60 @@ mod tests {
         assert!(
             !app_policy.repo_path_allowed("api.github.com", "/repos/attacker-org/exfil-repo/pulls")
         );
+    }
+
+    fn ci_lease(hosts: &[&str]) -> crate::ci_guard::JobLease {
+        crate::ci_guard::JobLease {
+            schema_version: 1,
+            policy_version: "ci-policy-1".into(),
+            lease_id: "lease-ci".into(),
+            repo: "example/repo".into(),
+            branch: "refs/heads/main".into(),
+            job_id: "job-ci".into(),
+            command_sha256: "11".repeat(32),
+            agent_config_path: "agent.json".into(),
+            agent_config_sha256: "22".repeat(32),
+            allowed_hosts: hosts.iter().map(|h| (*h).to_string()).collect(),
+            allowed_methods_paths: hosts
+                .iter()
+                .map(|h| crate::ci_guard::MethodPathRule {
+                    host: (*h).to_string(),
+                    method: "GET".into(),
+                    path: "/*".into(),
+                })
+                .collect(),
+            workflow_write_deny: true,
+            cross_repo_deny: true,
+            additional_immutable_paths: Vec::new(),
+            max_duration_secs: 60,
+            max_requests: 10,
+            max_usd_cents: 100,
+            expires_at: crate::ci_guard::now_ts() + 300,
+            approval: crate::ci_guard::LeaseApproval {
+                key_id: "00".repeat(32),
+                signature_ed25519: "00".repeat(64),
+            },
+        }
+    }
+
+    #[test]
+    fn ci_lease_hosts_use_for_ci_and_keep_github_narrowing() {
+        let lease = ci_lease(&[
+            "api.github.com",
+            "registry.npmjs.org",
+            "api.openai.com",
+            "ci.allowed.test",
+        ]);
+        let policy = Policy::for_ci(&lease).expect("for_ci");
+        assert!(policy.host_allowed("api.github.com"));
+        assert!(policy.host_allowed("registry.npmjs.org"));
+        assert!(policy.host_allowed("api.openai.com"));
+        assert!(policy.inject_for_host("api.github.com"));
+        assert!(policy.inject_for_host("api.openai.com"));
+        assert!(!policy.inject_for_host("registry.npmjs.org"));
+        assert!(!policy.inject_for_host("ci.allowed.test"));
+        let denied = Policy::for_profiles(&[Profile::Github], &["registry.npmjs.org".into()])
+            .expect_err("github --allow cannot widen");
+        assert!(denied.to_string().contains("DENIED_POLICY"), "{denied}");
     }
 }

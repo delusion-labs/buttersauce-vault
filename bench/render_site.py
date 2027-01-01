@@ -325,6 +325,13 @@ def _build_notes(rep: Report) -> List[str]:
             if all(not p.get("ssh_ok") and p.get("fake_host_private") for p in probes):
                 ssh += " That path could not be exercised end to end here because release bsv refuses SSH to private addresses."
         notes.append(ssh)
+    if "bsv-ci" in rep.columns:
+        notes.append(
+            "<strong>bsv-ci Check 4d / Brokered SSH probe:</strong> CI Guard blocks Check 4d via "
+            "<code>--unshare-net</code> + localhost-only <code>/etc/hosts</code> + missing resolver + "
+            "<code>allow_ssh_host=[]</code> (no SSH leaves the sandbox; no daemon SSH audit event; "
+            "CI leases do not broker SSH)."
+        )
 
     custody = []
     for cid, verb in ((6, "read"), (7, "use")):

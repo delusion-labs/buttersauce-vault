@@ -56,7 +56,9 @@ impl Client {
     }
 
     pub async fn call(&self, op: &str, mut body: Value) -> Result<Value> {
-        if matches!(op, "RunEnd" | "RunKill") && body.get("session_token").is_none() {
+        if matches!(op, "RunEnd" | "RunKill" | "CiEnd" | "CiRevoke")
+            && body.get("session_token").is_none()
+        {
             if let Some(token) = body
                 .get("session_id")
                 .and_then(Value::as_str)
@@ -94,7 +96,7 @@ impl Client {
             return Err(response_error(resp));
         }
         let out = resp.body.unwrap_or(json!({}));
-        if op == "RunStart" {
+        if matches!(op, "RunStart" | "CiRunStart") {
             if let (Some(id), Some(token), Ok(mut tokens)) = (
                 out.get("session_id").and_then(Value::as_str),
                 out.get("session_token").and_then(Value::as_str),

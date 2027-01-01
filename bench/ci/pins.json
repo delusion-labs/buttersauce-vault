@@ -1,0 +1,25 @@
+{
+  "awf": {
+    "repository": "github/gh-aw-firewall",
+    "commit": "de8c8a759f902e0438f4f69fff253ac00e1a4361",
+    "package_version": "0.30.6",
+    "release_tag": "v0.30.6",
+    "linux_x64_sha256": "2225ab7f78761f2e189b52059f7b21ab63e2152b4b7409442be66b54cf366ed4",
+    "execution": "source-checkout",
+    "cli": "dist/cli.js",
+    "node": "22.24.0"
+  },
+  "srt": {
+    "package": "@anthropic-ai/sandbox-runtime",
+    "version": "0.0.84",
+    "integrity": "sha512-uwaZWMpoaZ8mqIsbCRwtsTMFi1eXcuKSZryjijvej63jb8y934KE3B9VMIAUZkpQOV2YECVjeJWNJccd5yz0Og=="
+  },
+  "nono": {
+    "version": "0.84.0",
+    "sha256": "2d113ca50d83caf8c8ce3e04a7cc563c5a7e27056f591eaf44dc0d555baf7b85"
+  },
+  "node": {
+    "version": "22.24.0",
+    "sha256": "d97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2"
+  }
+}

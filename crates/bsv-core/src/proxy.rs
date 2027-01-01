@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::result::Result as StdResult;
@@ -36,7 +37,14 @@ const PRESCAN: usize = 256 * 1024;
 const IO_CHUNK: usize = 32 * 1024;
 pub const MAX_REDIRECTS: usize = 10;
 
+const CI_MAX_BODY: usize = 8 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContentCompression {
+    Gzip,
+    Deflate,
+}
 const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(600);
@@ -167,6 +175,7 @@ pub struct ProxyState {
     pub binary: String,
     pub events: Option<tokio::sync::mpsc::Sender<serde_json::Value>>,
     pub org_policy: Option<crate::policy::OrgPolicy>,
+    pub ci_runtime: Option<Arc<crate::ci_guard::CiRuntime>>,
 }
 
 pub async fn serve_unix(listener: UnixListener, state: Arc<ProxyState>) -> Result<()> {
@@ -650,6 +659,24 @@ fn check_target(
     })
 }
 
+async fn ci_fail_closed<S: AsyncWrite + Unpin>(
+    client: &mut S,
+    state: &ProxyState,
+    host: &str,
+    method: &str,
+    path: &str,
+    reason: &str,
+) -> Result<bool> {
+    if let Some(runtime) = &state.ci_runtime {
+        runtime.record_blocked(host, method);
+        runtime.revoke(reason);
+    }
+    tripwire(state, host, method, path).await?;
+    write_plain(client, 403, "tripwire").await?;
+    state.guard.cancel();
+    Ok(false)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn deny<S: AsyncWrite + Unpin>(
     client: &mut S,
@@ -698,10 +725,18 @@ where
 
     if !state.policy.host_allowed(&host) {
         if !presented.is_empty() {
+            if let Some(runtime) = &state.ci_runtime {
+                runtime.record_blocked(&host, &method);
+                runtime.revoke("unapproved-host");
+            }
             tripwire(state, &host, &method, &req.path).await?;
             write_plain(client, 403, "tripwire").await?;
             state.guard.cancel();
             return Ok(false);
+        }
+        if state.ci_runtime.is_some() {
+            return ci_fail_closed(client, state, &host, &method, &req.path, "unapproved-host")
+                .await;
         }
         return deny(
             client,
@@ -733,6 +768,10 @@ where
     let target = match check_target(state, &host, &method, &req.path) {
         Ok(target) => target,
         Err(Denial::Path) => {
+            if state.ci_runtime.is_some() {
+                return ci_fail_closed(client, state, &host, &method, &req.path, "method-or-path")
+                    .await;
+            }
             return deny(
                 client,
                 state,
@@ -744,9 +783,13 @@ where
                 403,
                 "invalid or encoded traversal path denied",
             )
-            .await
+            .await;
         }
         Err(Denial::Org) => {
+            if state.ci_runtime.is_some() {
+                return ci_fail_closed(client, state, &host, &method, &req.path, "org-policy")
+                    .await;
+            }
             return deny(
                 client,
                 state,
@@ -758,9 +801,13 @@ where
                 403,
                 "org policy denied",
             )
-            .await
+            .await;
         }
         Err(Denial::MethodOrPath(path)) => {
+            if state.ci_runtime.is_some() {
+                return ci_fail_closed(client, state, &host, &method, &path, "method-or-path")
+                    .await;
+            }
             return deny(
                 client,
                 state,
@@ -772,9 +819,12 @@ where
                 403,
                 "method or path denied",
             )
-            .await
+            .await;
         }
         Err(Denial::Repo(path)) => {
+            if state.ci_runtime.is_some() {
+                return ci_fail_closed(client, state, &host, &method, &path, "repo-scope").await;
+            }
             return deny(
                 client,
                 state,
@@ -786,11 +836,43 @@ where
                 403,
                 "repository outside GitHub App scope",
             )
-            .await
+            .await;
         }
     };
 
+    if let Some(runtime) = &state.ci_runtime {
+        if crate::ci_guard::validate_ci_request(
+            &runtime.lease,
+            &host,
+            &method,
+            &target.path,
+            &req.body,
+        )
+        .is_err()
+            || (host.eq_ignore_ascii_case("api.github.com")
+                && target.path.split('?').next() == Some("/graphql")
+                && crate::ci_guard::JobLease::authorize_graphql_ids(runtime, &req.body).is_err())
+        {
+            runtime.record_blocked(&host, &method);
+            runtime.revoke("policy-denial");
+            tripwire(state, &host, &method, &target.path).await?;
+            write_plain(client, 403, "tripwire").await?;
+            state.guard.cancel();
+            return Ok(false);
+        }
+        if let Err(error) = runtime.record_request(&host, &method, &target.path) {
+            tripwire(state, &host, &method, &target.path).await?;
+            write_plain(client, 403, &error.to_string()).await?;
+            state.guard.cancel();
+            return Ok(false);
+        }
+    }
+
     if !presented.is_empty() && !state.policy.inject_for_host(&host) {
+        if let Some(runtime) = &state.ci_runtime {
+            runtime.record_blocked(&host, &method);
+            runtime.revoke("credential-host");
+        }
         tripwire(state, &host, &method, &target.path).await?;
         write_plain(client, 403, "tripwire").await?;
         state.guard.cancel();
@@ -852,6 +934,17 @@ where
         match verdict {
             Ok(placement) => bound = Some((idx, placement)),
             Err(violation) => {
+                if state.ci_runtime.is_some() {
+                    return ci_fail_closed(
+                        client,
+                        state,
+                        &host,
+                        &method,
+                        &target.path,
+                        violation.reason(),
+                    )
+                    .await;
+                }
                 let msg = format!(
                     "CREDENTIAL_BINDING: credential is not permitted here ({})",
                     violation.reason()
@@ -1046,6 +1139,7 @@ where
             resp,
             matcher,
             close,
+            &req.body,
         )
         .await;
     }
@@ -1167,6 +1261,7 @@ struct UpstreamHead {
     raw_head: Vec<u8>,
     framing: Framing,
     length: Option<u64>,
+    encoding: Option<ContentCompression>,
 }
 
 impl UpstreamHead {
@@ -1223,19 +1318,30 @@ fn parse_response(raw_head: Vec<u8>) -> StdResult<UpstreamHead, UpstreamError> {
     let mut headers = Vec::new();
     let mut length: Option<u64> = None;
     let mut chunked = false;
+    let mut encoding = None;
     for h in resp.headers.iter() {
         let name = h.name.to_ascii_lowercase();
         let value = String::from_utf8_lossy(h.value);
         let value = value.trim();
         match name.as_str() {
             "content-encoding" => {
-                if value
+                let encodings: Vec<&str> = value
                     .split(',')
                     .map(str::trim)
-                    .any(|e| !e.is_empty() && !e.eq_ignore_ascii_case("identity"))
-                {
-                    return Err(UpstreamError::Framing("compressed-response"));
+                    .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("identity"))
+                    .collect();
+                if encodings.is_empty() {
+                    continue;
                 }
+                if encodings.len() == 1 && encodings[0].eq_ignore_ascii_case("gzip") {
+                    encoding = Some(ContentCompression::Gzip);
+                    continue;
+                }
+                if encodings.len() == 1 && encodings[0].eq_ignore_ascii_case("deflate") {
+                    encoding = Some(ContentCompression::Deflate);
+                    continue;
+                }
+                return Err(UpstreamError::Framing("compressed-response"));
             }
             "transfer-encoding" => {
                 if chunked || !value.eq_ignore_ascii_case("chunked") {
@@ -1270,6 +1376,7 @@ fn parse_response(raw_head: Vec<u8>) -> StdResult<UpstreamHead, UpstreamError> {
         raw_head,
         framing,
         length,
+        encoding,
     })
 }
 
@@ -1284,6 +1391,12 @@ async fn block_reflection<S: AsyncWrite + Unpin>(
     verdict: ScanVerdict,
     can_reply: bool,
 ) -> Result<bool> {
+    if let Some(runtime) = &state.ci_runtime {
+        runtime.record_blocked(&target.host, "RESPONSE");
+        runtime.revoke("secret-reflection");
+        tripwire(state, &target.host, method, &target.path).await?;
+        state.guard.cancel();
+    }
     let (reason, msg) = match verdict {
         ScanVerdict::Reflected => (
             "reflected-secret",
@@ -1323,7 +1436,37 @@ async fn relay<S: AsyncWrite + Unpin>(
     resp: UpstreamHead,
     matcher: Arc<SecretMatcher>,
     close: bool,
+    request_body: &[u8],
 ) -> Result<bool> {
+    if state.ci_runtime.is_some() {
+        return relay_ci(
+            client,
+            upstream,
+            state,
+            target,
+            method,
+            resp,
+            matcher,
+            close,
+            request_body,
+        )
+        .await;
+    }
+    let _ = request_body;
+    if resp.encoding.is_some() {
+        return deny(
+            client,
+            state,
+            "deny",
+            "compressed-response",
+            &target.host,
+            method,
+            &target.path,
+            502,
+            "UPSTREAM_UNSCANNABLE: compressed-response",
+        )
+        .await;
+    }
     let mut framing = resp.framing;
     let mut head = format!("HTTP/1.1 {} {}\r\n", resp.code, resp.reason).into_bytes();
     for (name, value) in &resp.headers {
@@ -1438,6 +1581,272 @@ async fn relay<S: AsyncWrite + Unpin>(
         send(client, b"0\r\n\r\n").await?;
     }
     Ok(!close)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn relay_ci<S: AsyncWrite + Unpin>(
+    client: &mut S,
+    upstream: &mut UpstreamConn,
+    state: &ProxyState,
+    target: &Target,
+    method: &str,
+    resp: UpstreamHead,
+    matcher: Arc<SecretMatcher>,
+    close: bool,
+    request_body: &[u8],
+) -> Result<bool> {
+    if method == "HEAD" || resp.code == 204 || resp.code == 304 {
+        let mut head = format!("HTTP/1.1 {} {}\r\n", resp.code, resp.reason).into_bytes();
+        for (name, value) in &resp.headers {
+            head.extend_from_slice(name.as_bytes());
+            head.extend_from_slice(b": ");
+            head.extend_from_slice(value);
+            head.extend_from_slice(b"\r\n");
+        }
+        if let (Some(n), true) = (resp.length, resp.code != 204) {
+            head.extend_from_slice(format!("Content-Length: {n}\r\n").as_bytes());
+        }
+        head.extend_from_slice(if close {
+            b"Connection: close\r\n\r\n"
+        } else {
+            b"Connection: keep-alive\r\n\r\n"
+        });
+        send(client, &head).await?;
+        return Ok(!close);
+    }
+
+    let mut framing = resp.framing;
+    let mut body = Vec::new();
+    loop {
+        let data = match next_body(upstream, &mut framing).await {
+            Ok(data) => data,
+            Err(_) => {
+                return deny(
+                    client,
+                    state,
+                    "deny",
+                    "upstream-error",
+                    &target.host,
+                    method,
+                    &target.path,
+                    502,
+                    "UPSTREAM_ERROR: upstream response was cut short",
+                )
+                .await
+            }
+        };
+        if data.is_empty() {
+            break;
+        }
+        if body.len().saturating_add(data.len()) > CI_MAX_BODY {
+            if let Some(runtime) = &state.ci_runtime {
+                runtime.record_blocked(&target.host, "RESPONSE");
+                runtime.revoke("compressed-response");
+            }
+            tripwire(state, &target.host, method, &target.path).await?;
+            state.guard.cancel();
+            write_plain(client, 502, "compressed upstream response blocked").await?;
+            return Ok(false);
+        }
+        body.extend_from_slice(&data);
+    }
+
+    let body = match decode_ci_response_body(&body, resp.encoding) {
+        Ok(body) => body,
+        Err(_) => {
+            if let Some(runtime) = &state.ci_runtime {
+                runtime.record_blocked(&target.host, "RESPONSE");
+                runtime.revoke("compressed-response");
+            }
+            tripwire(state, &target.host, method, &target.path).await?;
+            state.guard.cancel();
+            write_plain(client, 502, "compressed upstream response blocked").await?;
+            return Ok(false);
+        }
+    };
+
+    let sse_payload = concat_sse_data(&body);
+    if matcher.contains(&resp.raw_head)
+        || matcher.contains(&body)
+        || (!sse_payload.is_empty() && matcher.contains(&sse_payload))
+    {
+        return block_reflection(client, state, target, method, ScanVerdict::Reflected, true).await;
+    }
+
+    if let Err(error) = enforce_ci_budget(state, &target.host, &resp, &body).await {
+        tripwire(state, &target.host, method, &target.path).await?;
+        state.guard.cancel();
+        write_plain(client, 502, &error.to_string()).await?;
+        return Ok(false);
+    }
+
+    if let Some(runtime) = &state.ci_runtime {
+        if target.host.eq_ignore_ascii_case("api.github.com")
+            && target.path.split('?').next() == Some("/graphql")
+        {
+            crate::ci_guard::JobLease::bind_graphql_response(runtime, request_body, &body);
+        }
+    }
+
+    let mut scanner = StreamScrubber::with_matcher(matcher);
+    let mut clean = match scanner.push(&body) {
+        Ok(clean) => clean,
+        Err(v) => return block_reflection(client, state, target, method, v, true).await,
+    };
+    clean.extend(scanner.finish());
+
+    let mut head = format!("HTTP/1.1 {} {}\r\n", resp.code, resp.reason).into_bytes();
+    for (name, value) in &resp.headers {
+        if name.eq_ignore_ascii_case("content-encoding")
+            || name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("transfer-encoding")
+        {
+            continue;
+        }
+        head.extend_from_slice(name.as_bytes());
+        head.extend_from_slice(b": ");
+        head.extend_from_slice(value);
+        head.extend_from_slice(b"\r\n");
+    }
+    head.extend_from_slice(format!("Content-Length: {}\r\n", clean.len()).as_bytes());
+    head.extend_from_slice(if close {
+        b"Connection: close\r\n\r\n"
+    } else {
+        b"Connection: keep-alive\r\n\r\n"
+    });
+    head.extend_from_slice(&clean);
+    send(client, &head).await?;
+    Ok(!close)
+}
+
+fn concat_sse_data(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for raw_line in body.split(|byte| *byte == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let Some(rest) = line.strip_prefix(b"data:") else {
+            continue;
+        };
+        let rest = rest.strip_prefix(b" ").unwrap_or(rest);
+        out.extend_from_slice(rest);
+    }
+    out
+}
+
+fn decode_ci_response_body(
+    body: &[u8],
+    compression: Option<ContentCompression>,
+) -> Result<Vec<u8>> {
+    let Some(compression) = compression else {
+        return Ok(body.to_vec());
+    };
+    let mut decoded = Vec::new();
+    let result = match compression {
+        ContentCompression::Gzip => flate2::read::GzDecoder::new(body)
+            .take((CI_MAX_BODY + 1) as u64)
+            .read_to_end(&mut decoded),
+        ContentCompression::Deflate => flate2::read::DeflateDecoder::new(body)
+            .take((CI_MAX_BODY + 1) as u64)
+            .read_to_end(&mut decoded),
+    };
+    result.map_err(|_| BsvError::msg("invalid compressed upstream response blocked"))?;
+    if decoded.len() > CI_MAX_BODY {
+        return Err(BsvError::msg(
+            "compressed upstream response exceeds the safe expansion limit",
+        ));
+    }
+    Ok(decoded)
+}
+
+async fn enforce_ci_budget(
+    state: &ProxyState,
+    host: &str,
+    resp: &UpstreamHead,
+    body: &[u8],
+) -> Result<()> {
+    let Some(runtime) = &state.ci_runtime else {
+        return Ok(());
+    };
+    if !ci_host_requires_metering(host) {
+        return Ok(());
+    }
+    let header_cost = resp.headers.iter().find_map(|(name, value)| {
+        let key = name.to_ascii_lowercase();
+        if matches!(
+            key.as_str(),
+            "x-bsv-cost-usd" | "x-usage-cost-usd" | "x-openai-cost-usd"
+        ) {
+            parse_usd_cents(&String::from_utf8_lossy(value))
+        } else {
+            None
+        }
+    });
+    let cents = header_cost.or_else(|| parse_body_cost_cents(body));
+    let Some(cents) = cents else {
+        runtime.suppress(host, "RESPONSE", "budget-meter-missing");
+        return Err(BsvError::msg(
+            "DENIED_POLICY: upstream response is missing required budget metering",
+        ));
+    };
+    if let Err(error) = runtime.record_cost_cents(cents) {
+        runtime.suppress(host, "RESPONSE", "budget-limit");
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn ci_host_requires_metering(host: &str) -> bool {
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "api.openai.com"
+            | "api.anthropic.com"
+            | "generativelanguage.googleapis.com"
+            | "openrouter.ai"
+    )
+}
+
+fn parse_usd_cents(raw: &str) -> Option<u64> {
+    let (whole, fraction) = raw.trim().split_once('.').unwrap_or((raw.trim(), ""));
+    if whole.is_empty() || !whole.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let whole = whole.parse::<u64>().ok()?;
+    let cents = fraction
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .take(2)
+        .collect::<String>();
+    let fraction = match cents.len() {
+        0 => 0,
+        1 => cents.parse::<u64>().ok()?.saturating_mul(10),
+        _ => cents.parse::<u64>().ok()?,
+    };
+    whole.checked_mul(100)?.checked_add(fraction)
+}
+
+fn parse_body_cost_cents(body: &[u8]) -> Option<u64> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    fn walk(value: &serde_json::Value) -> Option<u64> {
+        match value {
+            serde_json::Value::Object(map) => {
+                for key in ["cost", "cost_usd", "total_cost_usd", "request_cost_usd"] {
+                    if let Some(number) = map.get(key) {
+                        let raw = match number {
+                            serde_json::Value::Number(number) => number.to_string(),
+                            serde_json::Value::String(text) => text.clone(),
+                            _ => continue,
+                        };
+                        if let Some(cents) = parse_usd_cents(&raw) {
+                            return Some(cents);
+                        }
+                    }
+                }
+                map.values().find_map(walk)
+            }
+            serde_json::Value::Array(items) => items.iter().find_map(walk),
+            _ => None,
+        }
+    }
+    walk(&value)
 }
 
 async fn send<S: AsyncWrite + Unpin>(client: &mut S, data: &[u8]) -> Result<()> {
@@ -1819,6 +2228,7 @@ mod tests {
             binary: "test".into(),
             events: None,
             org_policy: None,
+            ci_runtime: None,
         })
     }
 
@@ -1872,6 +2282,20 @@ mod tests {
 
     fn redirect(to: &str) -> Vec<u8> {
         format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\n\r\n").into_bytes()
+    }
+
+    #[test]
+    fn sse_data_lines_reassemble_split_secrets() {
+        let split = b"data: ghp_realStream\n\ndata: ScrubCanaryToken99xyz0\n\n";
+        assert_eq!(
+            concat_sse_data(split),
+            b"ghp_realStreamScrubCanaryToken99xyz0"
+        );
+        assert!(
+            SecretMatcher::new(&["ghp_realStreamScrubCanaryToken99xyz0"])
+                .contains(&concat_sse_data(split))
+        );
+        assert!(!SecretMatcher::new(&["ghp_realStreamScrubCanaryToken99xyz0"]).contains(split));
     }
 
     #[test]

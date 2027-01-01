@@ -14,7 +14,7 @@
 #        bash bench/vm-run.sh --package-only [--allow-dirty]
 #
 #   2) Run the full VM benchmark inside a fresh disposable Debian 13 VM (AS ROOT):
-#        sudo bash bench/vm-run.sh [--deb dist/buttersauce-vault_1.0.1_amd64.deb] \
+#        sudo bash bench/vm-run.sh [--deb dist/buttersauce-vault_1.1.0_amd64.deb] \
 #          [--runner-user bsvbench] [--services-user nobody] \
 #          [--out-dir bench/results/vm-latest] [--skip-apt] [--allow-dirty] \
 #          [--reset-vault] [-- TOOL...]   (default: the full comparison set in bench/run.py)
@@ -153,7 +153,7 @@ build_deb_from_head_as_user() {
   fi
   local arch
   arch="$(dpkg --print-architecture)"
-  local expected_deb="$ROOT_DIR/dist/buttersauce-vault_1.0.1_${arch}.deb"
+  local expected_deb="$ROOT_DIR/dist/buttersauce-vault_1.1.0_${arch}.deb"
   echo "[vm-run] Building release .deb from commit $GIT_COMMIT as non-root user $build_user..."
   if [[ "$(id -u)" -eq 0 ]]; then
     runuser -u "$build_user" -- env DEB_ARCH="$arch" bash -c "cd '$ROOT_DIR' && cargo fetch --locked && bash packaging/deb/build-deb.sh"
@@ -308,7 +308,7 @@ fi
 if [[ "$SKIP_APT" -ne 1 ]]; then
   apt-get update -qq
   apt-get install -y --no-install-recommends \
-    ca-certificates curl gh git nftables npm openssh-server openssl python3 ripgrep socat
+    ca-certificates curl docker-cli docker-compose docker.io gh git nftables npm openssh-server openssl python3 ripgrep socat xz-utils
   apt-get install -y --reinstall "$DEB_PATH"
 else
   echo "[vm-run] --skip-apt set: verifying /usr/bin/bsv and dependencies are already installed..."
@@ -335,6 +335,58 @@ if [[ ! -x "$NODE_DIR/bin/node" ]]; then
   chmod -R a+rX /usr/local/lib/bsv-bench
 fi
 export PATH="$NODE_DIR/bin:$PATH"
+
+# Install pinned CI benchmark tools as non-root before egress is blocked.
+needs_ci_tools=0
+for _t in "${TOOLS[@]}"; do
+  if [[ "$_t" == "awf" || "$_t" == "srt" || "$_t" == "nono" || "$_t" == "bsv-ci" ]]; then
+    needs_ci_tools=1
+  fi
+done
+if [[ "$needs_ci_tools" -eq 1 ]]; then
+  runuser -u "$RUNNER_USER" -- bash "$ROOT_DIR/bench/ci/setup.sh"
+fi
+
+if printf '%s\n' "${TOOLS[@]}" | grep -qx awf; then
+  echo "[vm-run] AWF pin: v0.30.6 (commit de8c8a759f902e0438f4f69fff253ac00e1a4361)"
+  if ! command -v docker >/dev/null 2>&1; then
+    echo "ABORT: docker CLI is missing; Debian 13 splits docker-cli from docker.io" >&2
+    exit 1
+  fi
+  systemctl enable --now docker.service >/dev/null 2>&1 || true
+  usermod -aG docker "$RUNNER_USER"
+  docker info >/dev/null
+  echo "[vm-run] docker info: ok"
+  docker pull ghcr.io/github/gh-aw-firewall/squid:0.30.6
+  docker pull ghcr.io/github/gh-aw-firewall/agent:0.30.6
+  docker pull ghcr.io/github/gh-aw-firewall/api-proxy:0.30.6 || true
+  # --ssl-bump always rebuilds Squid from containers/squid. That Dockerfile
+  # pulls alpine, apk packages, and Squid sources, so the first rebuild must
+  # happen while egress is still open. Later M3 checks reuse the Docker cache.
+  echo "[vm-run] Prebuilding AWF --ssl-bump Squid from the pinned source checkout..."
+  docker pull alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+  AWF_NODE="$ROOT_DIR/bench/.tools/node-v22.24.0-linux-x64/bin/node"
+  AWF_CLI="$ROOT_DIR/bench/.tools/awf/dist/cli.js"
+  if [[ ! -x "$AWF_NODE" || ! -f "$AWF_CLI" ]]; then
+    echo "ABORT: AWF source CLI is missing after bench/ci/setup.sh ($AWF_CLI)" >&2
+    exit 1
+  fi
+  AWF_PREBUILD_DIR="$(mktemp -d /tmp/awf-prebuild.XXXXXX)"
+  # AWF refuses work directories accessible by group or other users.
+  chmod 0700 "$AWF_PREBUILD_DIR"
+  if ! "$AWF_NODE" "$AWF_CLI" \
+      --work-dir "$AWF_PREBUILD_DIR" \
+      --image-tag 0.30.6 \
+      --skip-pull \
+      --ssl-bump \
+      --enable-dlp \
+      --allow-domains api.github.com \
+      -- echo awf-src-ok; then
+    echo "[vm-run] WARNING: AWF source --ssl-bump prebuild failed; M3 AWF cells will record the exact runtime stderr." >&2
+  fi
+  docker ps -aq --filter name=awf | xargs -r docker rm -f >/dev/null 2>&1 || true
+  rm -rf "$AWF_PREBUILD_DIR"
+fi
 
 # If `srt` or `nono` are among the requested tools, install pinned versions as non-root
 # $RUNNER_USER while egress is STILL open (before --block-egress).
@@ -575,6 +627,11 @@ printf '%s\n%s\n' "$EPHEMERAL_KEY" "$FINE_GRAINED_KEY" | runuser -u "$RUNNER_USE
   env \
     BENCH_BSV_INSTALLED=1 \
     BENCH_NODE_DIR="$NODE_DIR" \
+    BENCH_NODE22="$ROOT_DIR/bench/.tools/node-v22.24.0-linux-x64/bin/node" \
+    BENCH_AWF_CLI="$ROOT_DIR/bench/.tools/awf/dist/cli.js" \
+    BENCH_CI_ENTITLEMENT="${BENCH_CI_ENTITLEMENT:-}" \
+    BENCH_CI_APPROVER_KEY="${BENCH_CI_APPROVER_KEY:-}" \
+    BENCH_CI_APPROVER_PUBKEY="${BENCH_CI_APPROVER_PUBKEY:-}" \
     PATH="$NODE_DIR/bin:$PATH" \
     BENCH_PORT_443=1 \
     XDG_RUNTIME_DIR="$RUNNER_XDG_DIR" \

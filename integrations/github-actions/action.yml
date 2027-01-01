@@ -1,0 +1,48 @@
+name: Buttersauce CI Guard
+description: Run a self-hosted Debian 13 job through bsv ci and verify its signed proof
+inputs:
+  lease:
+    description: Externally signed CI Guard lease JSON
+    required: true
+  entitlement:
+    description: Signed CI Guard evaluation or organization entitlement
+    required: true
+  command:
+    description: Executable job script path; additional arguments belong in that script
+    required: true
+  proof:
+    description: Output .bsvproof path
+    required: false
+    default: bsv-ci.bsvproof
+  github-app:
+    description: Imported GitHub App name
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Verify CI Guard runner
+      shell: bash
+      run: bsv ci preflight
+    - name: Run gated job and verify receipt
+      shell: bash
+      env:
+        BSV_CI_LEASE: ${{ inputs.lease }}
+        BSV_CI_ENTITLEMENT: ${{ inputs.entitlement }}
+        BSV_CI_COMMAND: ${{ inputs.command }}
+        BSV_CI_PROOF: ${{ inputs.proof }}
+        BSV_CI_GITHUB_APP: ${{ inputs.github-app }}
+      run: |
+        set -euo pipefail
+        app_args=()
+        if [[ -n "$BSV_CI_GITHUB_APP" ]]; then
+          app_args+=(--github-app "$BSV_CI_GITHUB_APP")
+        fi
+        bsv ci run \
+          --lease "$BSV_CI_LEASE" \
+          --entitlement "$BSV_CI_ENTITLEMENT" \
+          --proof-out "$BSV_CI_PROOF" \
+          "${app_args[@]}" \
+          -- "$BSV_CI_COMMAND"
+        pubkey="$(bsv ci pubkey)"
+        bsv ci verify-proof "$BSV_CI_PROOF" --pubkey "$pubkey"

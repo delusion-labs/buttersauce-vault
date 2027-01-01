@@ -1,0 +1,32 @@
+.buttersauce-ci-guard:
+  tags:
+    - buttersauce-debian13
+  variables:
+    BSV_CI_LEASE: lease.json
+    BSV_CI_ENTITLEMENT: ci-guard.bsvlic
+    BSV_CI_COMMAND: ci-job.sh
+    BSV_CI_PROOF: bsv-ci.bsvproof
+  script:
+    - bsv ci preflight
+    - |
+      set -eu
+      if [ -n "${BSV_CI_GITHUB_APP:-}" ]; then
+        bsv ci run \
+          --lease "$BSV_CI_LEASE" \
+          --entitlement "$BSV_CI_ENTITLEMENT" \
+          --proof-out "$BSV_CI_PROOF" \
+          --github-app "$BSV_CI_GITHUB_APP" \
+          -- "$BSV_CI_COMMAND"
+      else
+        bsv ci run \
+          --lease "$BSV_CI_LEASE" \
+          --entitlement "$BSV_CI_ENTITLEMENT" \
+          --proof-out "$BSV_CI_PROOF" \
+          -- "$BSV_CI_COMMAND"
+      fi
+    - bsv ci verify-proof "$BSV_CI_PROOF" --pubkey "$(bsv ci pubkey)"
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - bsv-ci.bsvproof

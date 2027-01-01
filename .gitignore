@@ -16,3 +16,7 @@
 *.sqlite-*
 BSV_HOME/
 .bsv-session/
+/LAUNCHPROOF_SPEC.md
+/SECURITY_ENHANCEMENTS_BACKLOG.md
+/internal/
+/docs/internal/

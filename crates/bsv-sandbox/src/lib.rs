@@ -155,7 +155,23 @@ impl VaultSession {
 
     /// Spawn with an explicit I/O mode.
     pub async fn spawn_with_io(cfg: VaultSessionConfig, io: IoMode) -> Result<Self, SandboxError> {
-        let spawned = spawn_vault_child(&cfg, io)?;
+        Self::spawn_with_io_and_read_only(cfg, io, &[]).await
+    }
+
+    /// Spawn a session with selected repository paths over-mounted read-only.
+    pub async fn spawn_with_read_only(
+        cfg: VaultSessionConfig,
+        read_only_paths: &[PathBuf],
+    ) -> Result<Self, SandboxError> {
+        Self::spawn_with_io_and_read_only(cfg, IoMode::Capture, read_only_paths).await
+    }
+
+    async fn spawn_with_io_and_read_only(
+        cfg: VaultSessionConfig,
+        io: IoMode,
+        read_only_paths: &[PathBuf],
+    ) -> Result<Self, SandboxError> {
+        let spawned = spawn_vault_child(&cfg, io, read_only_paths)?;
         Ok(Self {
             child: spawned.child,
             helper_dir: spawned.helper_dir,
@@ -1186,7 +1202,11 @@ fn write_helper_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), Sandbox
     Ok(())
 }
 
-fn spawn_vault_child(cfg: &VaultSessionConfig, io: IoMode) -> Result<SpawnedSession, SandboxError> {
+fn spawn_vault_child(
+    cfg: &VaultSessionConfig,
+    io: IoMode,
+    read_only_paths: &[PathBuf],
+) -> Result<SpawnedSession, SandboxError> {
     validate_argv(&cfg.argv)?;
     let cwd = std::fs::canonicalize(&cfg.cwd)
         .map_err(|error| SandboxError(format!("canonicalize cwd: {error}")))?;
@@ -1296,6 +1316,25 @@ fn spawn_vault_child(cfg: &VaultSessionConfig, io: IoMode) -> Result<SpawnedSess
                 target.display().to_string(),
             ]);
         }
+    }
+    for requested in read_only_paths {
+        let target = std::fs::canonicalize(requested).map_err(|error| {
+            SandboxError(format!(
+                "CI immutable path `{}` is missing or ambiguous: {error}",
+                requested.display()
+            ))
+        })?;
+        if !target.starts_with(&cwd) {
+            return Err(SandboxError(format!(
+                "CI immutable path `{}` is outside cwd",
+                requested.display()
+            )));
+        }
+        args.extend([
+            "--ro-bind".into(),
+            target.display().to_string(),
+            target.display().to_string(),
+        ]);
     }
     let guest_hosts = session_dir.join("hosts");
     if guest_hosts.is_file() {
@@ -1670,6 +1709,142 @@ pub fn spawn_cli_with_env(
     cmd.envs(env.iter().map(|(key, value)| (key, value)));
     cmd.spawn()
         .map_err(|error| SandboxError(format!("spawn bsv: {error}")))
+}
+
+pub struct CiPreflight {
+    pub bubblewrap: String,
+    pub cgroup_v2_wrapper: bool,
+    pub pid_group_tools_ready: bool,
+}
+
+pub fn preflight_ci() -> Result<CiPreflight, SandboxError> {
+    enforce_bwrap_floor()?;
+    let version = current_bwrap_version()
+        .ok_or_else(|| SandboxError("CI Guard cannot determine Bubblewrap version".into()))?;
+    let cgroup_v2_wrapper = bwrap_supports_tmpfs_size()? || systemd_run_user_works();
+    let pid_group_tools_ready = resolve_tool("prlimit").is_ok() && systemd_run_user_works();
+    if !cgroup_v2_wrapper || !pid_group_tools_ready {
+        return Err(SandboxError(
+            "CI Guard cgroup/PID cleanup prerequisites are unavailable".into(),
+        ));
+    }
+    let bwrap = resolve_tool("bwrap")?;
+    #[expect(clippy::disallowed_methods)]
+    let output = std::process::Command::new(&bwrap)
+        .args([
+            "--ro-bind",
+            "/",
+            "/",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--unshare-user",
+            "--unshare-pid",
+            "--unshare-net",
+            "/bin/true",
+        ])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .map_err(|error| SandboxError(format!("CI Bubblewrap probe failed: {error}")))?;
+    if !output.status.success() {
+        return Err(SandboxError(format!(
+            "CI Bubblewrap/AppArmor probe failed (exit {}): {}",
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(CiPreflight {
+        bubblewrap: format!("{}.{}.{}", version.0, version.1, version.2),
+        cgroup_v2_wrapper,
+        pid_group_tools_ready,
+    })
+}
+
+pub struct GitRepoState {
+    pub commit: String,
+    pub tree: String,
+    pub changed_files: Vec<String>,
+}
+
+pub fn git_repo_state(cwd: &Path) -> Result<GitRepoState, SandboxError> {
+    let git = resolve_tool("git")?;
+    let commit = git_output(&git, cwd, &["rev-parse", "HEAD"])?;
+    let tree = git_output(&git, cwd, &["rev-parse", "HEAD^{tree}"])?;
+    let status = git_output_bytes(
+        &git,
+        cwd,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    )?;
+    let mut changed_files = Vec::new();
+    let mut entries = status
+        .split(|byte| *byte == 0)
+        .filter(|item| !item.is_empty());
+    while let Some(entry) = entries.next() {
+        if entry.len() < 4 {
+            return Err(SandboxError("CI Guard could not parse git status".into()));
+        }
+        let raw = String::from_utf8_lossy(&entry[3..]).into_owned();
+        if entry.starts_with(b"R ") || entry.starts_with(b"C ") {
+            if let Some(target) = entries.next() {
+                changed_files.push(String::from_utf8_lossy(target).into_owned());
+            }
+        }
+        changed_files.push(raw);
+    }
+    changed_files.sort();
+    changed_files.dedup();
+    Ok(GitRepoState {
+        commit,
+        tree,
+        changed_files,
+    })
+}
+
+pub fn sha256_file(path: &Path) -> Result<String, SandboxError> {
+    const MAX_WATCH_FILE: u64 = 4 * 1024 * 1024;
+    let link_metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| SandboxError(format!("stat `{}`: {error}", path.display())))?;
+    if link_metadata.file_type().is_symlink() {
+        return Err(SandboxError(format!(
+            "CI watched file `{}` must not be a symlink",
+            path.display()
+        )));
+    }
+    if !link_metadata.is_file() || link_metadata.len() > MAX_WATCH_FILE {
+        return Err(SandboxError(format!(
+            "CI watched file `{}` must be a regular file no larger than {MAX_WATCH_FILE} bytes",
+            path.display()
+        )));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|error| SandboxError(format!("read `{}`: {error}", path.display())))?;
+    Ok(hex::encode(Sha256::digest(bytes)))
+}
+
+fn git_output(git: &Path, cwd: &Path, args: &[&str]) -> Result<String, SandboxError> {
+    let bytes = git_output_bytes(git, cwd, args)?;
+    Ok(String::from_utf8_lossy(&bytes).trim().to_string())
+}
+
+fn git_output_bytes(git: &Path, cwd: &Path, args: &[&str]) -> Result<Vec<u8>, SandboxError> {
+    #[expect(clippy::disallowed_methods)]
+    let output = std::process::Command::new(git)
+        .args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .map_err(|error| SandboxError(format!("git execution failed: {error}")))?;
+    if !output.status.success() {
+        return Err(SandboxError(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(output.stdout)
 }
 
 /// Best-effort desktop notification from the developer session.
