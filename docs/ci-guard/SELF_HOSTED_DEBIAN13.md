@@ -7,7 +7,7 @@ packaged `bubblewrap >= 0.12.0` floor is not optional.
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y ./buttersauce-vault_1.1.0_amd64.deb
+sudo apt-get install -y ./buttersauce-vault_1.1.1_amd64.deb
 bsv ci preflight
 ```
 

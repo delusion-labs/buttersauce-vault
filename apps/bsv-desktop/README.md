@@ -1,8 +1,8 @@
-# Buttersauce Vault Desktop (`buttersauce-vault-desktop`) 1.1.0
+# Buttersauce Vault Desktop (`buttersauce-vault-desktop`) 1.1.1
 
 An optional, zero-bundler Tauri 2 companion for Linux desktops that gives you visual visibility and control over your local `buttersauce-vaultd` daemon — without turning the vault into a web dashboard or pulling GUI libraries into the headless server package.
 
-Connects exclusively to `/run/buttersauce-vault/vaultd.sock` (`BSV_SOCKET` overrides for development/tests). Never opens `vault.sqlite` or `audit.sqlite`. Zero browser storage. Zero external network requests. Requires `buttersauce-vaultd` 1.1.0.
+Connects exclusively to `/run/buttersauce-vault/vaultd.sock` (`BSV_SOCKET` overrides for development/tests). Never opens `vault.sqlite` or `audit.sqlite`. Zero browser storage. Zero external network requests. Requires `buttersauce-vaultd` 1.1.1.
 
 ---
 

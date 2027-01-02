@@ -153,8 +153,8 @@ async fn cli_version_keygen_pair_and_approval_gates() {
     assert_ok(&version, "bsv --version");
     let version_text = combined(&version);
     assert!(
-        version_text.contains("1.1.0"),
-        "bsv --version must report 1.1.0: {version_text}"
+        version_text.contains("1.1.1"),
+        "bsv --version must report 1.1.1: {version_text}"
     );
 
     let keygen = run_cli(

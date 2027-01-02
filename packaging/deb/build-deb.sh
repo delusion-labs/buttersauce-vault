@@ -2,7 +2,7 @@
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
-version=1.1.0
+version=1.1.1
 arch=${DEB_ARCH:-amd64}
 test_key=5c3f3218bf7f1b8bf1d6b5b590fe82af2af728e64cb77491e6f67c774aa46b31
 pubkey_file="$root/packaging/deb/issuer-pubkey.hex"

@@ -1,9 +1,9 @@
 Package: buttersauce-vault-desktop
-Version: 1.1.0
+Version: 1.1.1
 Section: utils
 Priority: optional
 Architecture: amd64
-Depends: buttersauce-vault (= 1.1.0), @SHLIBS@, libayatana-appindicator3-1
+Depends: buttersauce-vault (= 1.1.1), @SHLIBS@, libayatana-appindicator3-1
 Maintainer: Delusion Labs <support@buttersauce.dev>
 Homepage: https://buttersauce.dev
 Description: Desktop companion for Buttersauce Vault

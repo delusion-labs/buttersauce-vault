@@ -472,10 +472,10 @@ test("pluralization, destination formatting, and approval inputs meet accessibil
   assert.doesNotMatch(source, /approvalGrant|approval_grant|submit_approval/);
 });
 
-test("markup matches v1.1.0 and every element the script uses exists", () => {
+test("markup matches v1.1.1 and every element the script uses exists", () => {
   const html = readFileSync("ui/index.html", "utf8");
   const version = JSON.parse(readFileSync("package.json", "utf8")).version;
-  assert.equal(version, "1.1.0");
+  assert.equal(version, "1.1.1");
   assert.equal(JSON.parse(readFileSync("src-tauri/tauri.conf.json", "utf8")).version, version);
   assert.ok(html.includes(`Vault ${version}`));
   const kinds = html.match(/<select id="import-kind"[^>]*>(.*?)<\/select>/)[1];

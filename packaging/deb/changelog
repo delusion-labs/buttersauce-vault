@@ -1,3 +1,10 @@
+buttersauce-vault (1.1.1) unstable; urgency=medium
+
+  * Upgrade desktop dependency zbus from 6.11.0 to 6.12.0 for RUSTSEC-2026-0752.
+  * Rebuild the 1.1.1 packages from the patched desktop lockfile.
+
+ -- Delusion Labs <support@buttersauce.dev>  Sat, 02 Jan 2027 01:20:00 +0100
+
 buttersauce-vault (1.1.0) unstable; urgency=medium
 
   * Add entitlement-gated Buttersauce CI Guard leases, enforcement, and signed

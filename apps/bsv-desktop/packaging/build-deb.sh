@@ -2,7 +2,7 @@
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd)
-version=1.1.0
+version=1.1.1
 
 if [ "${BSV_DEB_TEST_BUILD:-}" = "1" ]; then
     test_build=1
